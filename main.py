@@ -1,0 +1,168 @@
+# FJSP_Spanish_Pilot/scripts/main.py
+if __name__ == "__main__" and __package__ is None:
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pathlib import Path
+import argparse, subprocess, sys
+import torch
+import webbrowser
+from datetime import datetime
+
+from FJSP_Spanish_Pilot.data.factory_loader import FactoryLoader
+from FJSP_Spanish_Pilot.data.request_source import RequestSource
+from FJSP_Spanish_Pilot.graph.obs_builder import ObservationBuilder
+from FJSP_Spanish_Pilot.environment.masks import MaskBuilder
+from FJSP_Spanish_Pilot.rl.env_fjsp import FJSPEnv
+from FJSP_Spanish_Pilot.rl.env_fjsp import SimpleRequestGenerator
+from FJSP_Spanish_Pilot.models.actor_critic_fjsp import ActorCriticFJSP
+from FJSP_Spanish_Pilot.rl.train_ppo import ppo_train
+from FJSP_Spanish_Pilot.environment.services import ALL_SERVICES
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+def parse_args():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--start-gantt", action="store_true", help="Launch Streamlit Gantt dashboard")
+    
+    ap.add_argument("--events-path", default=str(PROJECT_ROOT / "logs" / "events.jsonl"),
+                    help="Path to events.jsonl")
+    ap.add_argument("--gantt-port", type=int, default=8501, help="Streamlit port")
+    return ap.parse_args()
+
+
+
+def maybe_launch_gantt(args):
+    if not args.start_gantt:
+        return
+
+    app_path = PROJECT_ROOT / "apps" / "gantt_app.py"
+    events_path = Path(args.events_path).resolve()
+
+    print(f"[GANTT] PROJECT_ROOT = {PROJECT_ROOT}")
+    print(f"[GANTT] app_path     = {app_path}  exists={app_path.exists()}")
+    print(f"[GANTT] events_path  = {events_path}  exists={events_path.exists()}")
+
+    if not app_path.exists():
+        print("[GANTT][ERROR] Δεν βρίσκω το apps/gantt_app.py.")
+        return
+
+   
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+    if not events_path.exists():
+        events_path.touch()
+
+  
+    logs_dir = PROJECT_ROOT / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_log_path = logs_dir / f"streamlit_{stamp}.log"
+    out_log = out_log_path.open("w")
+
+    
+    cmd = [
+        sys.executable, "-m", "streamlit", "run", str(app_path),
+        "--", "--events", str(events_path),
+        "--server.port", str(args.gantt_port),
+        "--server.headless", "true",
+        "--browser.gatherUsageStats", "false",
+        
+        "--server.address", "0.0.0.0",
+        
+    ]
+
+    print(f"[GANTT] launching: {' '.join(cmd)}  (cwd={PROJECT_ROOT})")
+    print(f"[GANTT] tail -f {out_log_path}  # δες URL/σφάλματα")
+
+    try:
+        p = subprocess.Popen(
+            cmd,
+            cwd=str(PROJECT_ROOT),         
+            stdout=out_log,
+            stderr=subprocess.STDOUT,
+        )
+        print(f"[GANTT] PID={p.pid}")
+       
+        try:
+            webbrowser.open(f"http://localhost:{args.gantt_port}")
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[GANTT][ERROR] Popen failed: {e}")
+
+def main(args):
+    # =======================
+    # 1) Factory + Transitions 
+    # =======================
+    factory_path = "/home/aktenidis/JSSPprojects/FJSP_Spanish_Pilot/synthetic_data/factory_transition.json"
+    loader = FactoryLoader(factory_path, horizon_days=30, default_transition=0)
+    g0, transition_matrix, t0 = loader.load()
+
+    start_now = t0.hour*60 + t0.minute
+    mask_builder = MaskBuilder()
+    obs_builder  = ObservationBuilder(mask_builder)
+
+    maybe_launch_gantt(args)
+
+    # 3) Request generator
+    req_gen = SimpleRequestGenerator(
+        services_catalog=ALL_SERVICES,
+        lam_per_hour=6.0,
+        parts_range=(1, 500),
+        multiplier_range=(0.0, 1.0),
+        due_days_range=(2, 7),
+        due_margin_days=2,
+        customer_tt_range=(0, 240),
+        rng_seed=42
+    )
+
+    env = FJSPEnv(
+        g=g0,
+        obs_builder=obs_builder,
+        request_gen=req_gen,
+        transition_matrix=transition_matrix,
+        horizon_minutes=8*60,
+        start_now=start_now,
+        advance_policy="event",
+        fixed_dt=1.0,
+        verbose=True,
+        
+        log_jsonl_path=args.events_path
+    )
+
+    # 4) Model 
+    wl, wu = env._current_window()
+    probe_obs = obs_builder.build(
+        env.g, env.now,
+        window=(wl, wu),
+        fixed_constraints=env.fixed_constraints,
+        transition_matrix=env.transition_matrix
+    )
+    hetero = obs_builder.build_heterodata(env.g, probe_obs)
+    in_dims = {nt: hetero[nt].x.size(1) for nt in hetero.node_types}
+    model = ActorCriticFJSP(in_dims, hidden_dim=128, gnn_out=64, heads=4, dropout=0.1, pair_d=128)
+
+    # 5) Train PPO
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    ppo_train(
+        env, model, obs_builder,
+        device=device,
+        updates=200,
+        target_steps_per_update=32768,
+        max_ep_len=2048,
+        epochs=3,
+        minibatch_size=1024,
+        gamma=0.99, gae_lambda=0.95,
+        clip_eps=0.2, value_coef=0.5, entropy_coef=0.01,
+        lr=3e-4,
+        kl_threshold=None,
+        save_assigned_path=str(Path("Requests_training") / "final_assignments.json")
+    )
+
+if __name__ == "__main__":
+    args = parse_args()
+    
+    
+    main(args)
