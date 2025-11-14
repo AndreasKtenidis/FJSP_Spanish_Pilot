@@ -1,0 +1,9 @@
+{
+  "metrics": {
+    "weekly": "/home/aktenidis/JSSPprojects/FJSP_Spanish_Pilot/out/aggregates/weekly_metrics.json",
+    "monthly": "/home/aktenidis/JSSPprojects/FJSP_Spanish_Pilot/out/aggregates/monthly_metrics.json",
+    "yearly": "/home/aktenidis/JSSPprojects/FJSP_Spanish_Pilot/out/aggregates/yearly_metrics.json"
+  },
+  "archives_dir": "/home/aktenidis/JSSPprojects/FJSP_Spanish_Pilot/out/aggregates/archives",
+  "plots_dir": "/home/aktenidis/JSSPprojects/FJSP_Spanish_Pilot/out/plots"
+}

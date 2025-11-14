@@ -89,41 +89,39 @@ class ObservationBuilder:
         """
         Creates observation WITH pre-filtering:
         - keeps only ops/slots in [wl, wu) if window is given,
-        - applies fixed constraints (op->slot, op->machine) before building the action space.
+        - applies HARD fixed constraints (op->slot) before building the action space,
+        - does NOT apply any op->machine soft preferences as constraints (soft = bias-only).
         """
 
-        #  unpack window
+        # --- unpack window
         wl, wu = (None, None)
         if window is not None:
             wl, wu = float(window[0]), float(window[1])
 
-        #  default fixed constraints container
+        # --- default fixed constraints container (HARD only)
         if fixed_constraints is None:
-            fixed_constraints = {"op2slot": set(), "op2mach": {}}
+            fixed_constraints = {"op2slot": set()}  # no op2mach here (soft is bias-only)
         op2slot_fixed: set[tuple[str, str]] = set(fixed_constraints.get("op2slot", set()))
-        op2mach_fixed: dict[str, str] = dict(fixed_constraints.get("op2mach", {}))
 
-        #  IDs for HeteroData
+        # --- IDs for HeteroData
         all_op_ids   = list(g.operations.keys())
         machine_ids  = list(g.machines.keys())
         provider_ids = list(g.providers.keys())
         part_ids     = list(g.parts.keys())
 
-        # WAITING ops  + window filter
+        # --- WAITING ops + window filter (ops that can start before window ends)
         waiting_op_ids = [oid for oid, o in g.operations.items() if o.status == OpStatus.WAITING]
-        # time-order for stability
         waiting_op_ids.sort(key=lambda oid: (g.operations[oid].earliest_start, g.operations[oid].step_idx, oid))
         if wu is not None:
-            #save op that can start before window ends
             waiting_op_ids = [oid for oid in waiting_op_ids if g.operations[oid].earliest_start < wu]
 
-        #  Slots + window filter
+        # --- Slots + window filter
         slot_ids = list(g.slots.keys())
         slot_ids.sort(key=lambda sid: (g.slots[sid].start, g.slots[sid].end, sid))
         if wl is not None and wu is not None:
             slot_ids = [sid for sid in slot_ids if (g.slots[sid].start >= wl and g.slots[sid].start < wu)]
 
-        # build masks from MaskBuilder 
+        # --- build masks from MaskBuilder
         ops_m, slots_m, prec, elig, timefit = self.mb.build(
             g, now,
             transition_matrix=transition_matrix,
@@ -132,53 +130,49 @@ class ObservationBuilder:
         )
         assert ops_m == waiting_op_ids and slots_m == slot_ids, "ID ordering mismatch in ObservationBuilder.build"
 
-        #  helper: allowed slots per op based on fixes
-        # 1) if (op,slot) fixed -> only this pair
-        # 2) else if op->machine fixed -> only slots of machine
-        # 3) else -> all slots
+        slot_index = {sid: idx for idx, sid in enumerate(slot_ids)}
         slot_ids_set = set(slot_ids)
-        machine_of_slot = {sid: g.slots[sid].machine_id for sid in slot_ids}  
-        op_allowed_slots: dict[str, list[str]] = {}
 
-        #  fixed op2slot per op
+        # --- HARD helper: allowed slots per op based on HARD fixes only
+        # 1) if (op,slot) fixed -> only this pair (if it survives the window filter)
+        # 2) else -> all slots; soft (op->machine) never restricts eligibility here
         op2slot_fixed_map: dict[str, set[str]] = {}
         for (fo, fs) in op2slot_fixed:
             op2slot_fixed_map.setdefault(fo, set()).add(fs)
 
+        op_allowed_slots: dict[str, list[str]] = {}
         for oid in waiting_op_ids:
             if oid in op2slot_fixed_map:
-                # save only  fixed slots at current window/slot set
-                cand = [sid in slot_ids_set and sid or None for sid in op2slot_fixed_map[oid]]
-                allowed = [sid for sid in cand if sid is not None]
-            elif oid in op2mach_fixed:
-                mid = op2mach_fixed[oid]
-                allowed = [sid for sid in slot_ids if machine_of_slot.get(sid) == mid]
+                # keep only fixed slots that still exist in this snapshot/window
+                fixed_sids = op2slot_fixed_map[oid]
+                allowed = [sid for sid in fixed_sids if sid in slot_ids_set]
             else:
-                allowed = slot_ids  # without fixing
-
+                allowed = slot_ids  # no soft restriction here
             op_allowed_slots[oid] = allowed
 
-        # --- flat action map + valid mask 
+        # --- flat action map + valid mask
         action_ids, valid = [], []
         for i, oid in enumerate(waiting_op_ids):
             allowed = op_allowed_slots.get(oid, [])
             if not allowed:
-                continue  
+                continue
             for sid in allowed:
-                j = slot_ids.index(sid)  
-                action_ids.append((i, j))
+                j = slot_index.get(sid)
+                if j is None:
+                    continue
                 v = 1 if (prec[oid] and elig.get((oid, sid), False) and timefit.get((oid, sid), False)) else 0
+                action_ids.append((i, j))
                 valid.append(v)
 
-        # tensors
+        # --- tensors
         action_ids_t = torch.tensor(action_ids, dtype=torch.long) if action_ids else torch.zeros(0, 2, dtype=torch.long)
         valid_mask_t = torch.tensor(valid, dtype=torch.bool) if valid else torch.zeros(0, dtype=torch.bool)
 
-        # features 
+        # --- features
         op_feats = torch.stack([self._op_feature(g, oid, now) for oid in waiting_op_ids]) if waiting_op_ids else torch.zeros(0, 5)
         slot_feats = torch.stack([self._slot_feature(g, sid, now) for sid in slot_ids]) if slot_ids else torch.zeros(0, 4)
 
-        # index maps,  'op_waiting' & 'slot' are at filtered IDs)
+        # --- index maps
         idx_maps = {
             "op": {oid: i for i, oid in enumerate(all_op_ids)},
             "op_waiting": {oid: i for i, oid in enumerate(waiting_op_ids)},
@@ -204,6 +198,7 @@ class ObservationBuilder:
             idx_maps=idx_maps,
             window=(wl, wu) if (window is not None) else None
         )
+
 
 
     # -----------------------

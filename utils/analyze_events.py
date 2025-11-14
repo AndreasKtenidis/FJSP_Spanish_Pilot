@@ -1,30 +1,84 @@
-# analyze_events_v2.py
+# analyze_events.py
 import json
-import sys
 import argparse
 from collections import defaultdict, Counter
 from statistics import mean, median
 from math import inf
 
+# ---------------- utils ----------------
+def pct(x, total):
+    return (100.0 * x / total) if total else 0.0
+
+def pctl(vals, q):
+    if not vals:
+        return 0.0
+    vs = sorted(vals)
+    if len(vs) == 1:
+        return float(vs[0])
+    idx = min(len(vs) - 1, max(0, int(round((q/100.0) * (len(vs)-1)))))
+    return float(vs[idx])
+
+def round_decision(t):
+    
+    return None if t is None else round(float(t), 4)
+
+def interval_union_length(intervals):
+    if not intervals:
+        return 0.0
+    segs = sorted((float(l), float(r)) for (l, r) in intervals if r > l)
+    merged = []
+    cl, cr = segs[0]
+    for l, r in segs[1:]:
+        if l <= cr:
+            cr = max(cr, r)
+        else:
+            merged.append((cl, cr))
+            cl, cr = l, r
+    merged.append((cl, cr))
+   
+    return sum(cr - cl for (cl, cr) in merged)
+
+def gini(values):
+    """
+Gini coefficient (0=perfectly equal distribution, 1=maximum inequality).
+Handles non-negative values. If all 0 or 1 elements -> 0.0
+"""
+    vals = [float(v) for v in values if v is not None]
+    vals = [v for v in vals if v >= 0.0]
+    n = len(vals)
+    if n <= 1:
+        return 0.0
+    s = sum(vals)
+    if s <= 1e-12:
+        return 0.0
+    vals.sort()
+    # G = (1/(n*μ)) * (sum_{i=1..n} (2i-n-1) * x_i)
+    cum = 0.0
+    for i, x in enumerate(vals, start=1):
+        cum += (2*i - n - 1) * x
+    return abs(cum) / (n * s)
+
+# --------------- args ------------------
 def parse_args():
-    ap = argparse.ArgumentParser(description="Analyze FJSP JSONL event logs (new format).")
+    ap = argparse.ArgumentParser(description="Analyze FJSP JSONL event logs (extended).")
     ap.add_argument(
-        "path",
-        nargs="?",                                   # το κάνει optional
-        default="/home/aktenidis/JSSPprojects/FJSP_Spanish_Pilot/logs/events.jsonl",
-        help="Path to events.jsonl (default: logs/events.jsonl)"
+        "path", nargs="?",
+        default="/home/aktenidis/JSSPprojects/logs/events.jsonl",
+        help="Path to events.jsonl (default shown)"
     )
     ap.add_argument("--top", type=int, default=15, help="Show top-N rows in printed tables")
     ap.add_argument("--idle-threshold", type=float, default=180.0,
                     help="Minutes without assignments to flag a stall (default: 180)")
     ap.add_argument("--csv", default=None, help="Optional CSV export for machine table")
     ap.add_argument("--providers-csv", default=None, help="Optional CSV export for provider table")
+    ap.add_argument("--kpis", action="store_true",
+                    help="Print extra KPIs (Gini, avg op duration stats, window width stats, provider capacity utilizations)")
     return ap.parse_args()
 
 def load_jsonl(path):
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
-            line=line.strip()
+            line = line.strip()
             if not line:
                 continue
             try:
@@ -32,46 +86,173 @@ def load_jsonl(path):
             except Exception:
                 continue
 
-def analyze(path, topN=15, idle_threshold=180.0):
-    # Containers
-    assigns_by_machine = defaultdict(list)   # key="prov/mach" -> list of dicts with assignment info
-    assigns_by_provider = defaultdict(list)
-    all_assigns_times = []                  # (start_min, end_min)
-    overlaps = []                           # list of conflict tuples
-    window_rolls = []                       # (from, to)
+#
+def add_window_record(wtl, ep_id, anchor, wl, wu, kind):
+    if ep_id is None:
+        return
+    try:
+        ep_id = int(ep_id)
+    except Exception:
+        ep_id = -1
+    if wl is None or wu is None:
+        return
+    wtl[ep_id].append({
+        "anchor": float(anchor) if anchor is not None else -inf,
+        "wl": float(wl), "wu": float(wu),
+        "kind": str(kind)
+    })
+
+def pick_window_for_decision(wtl, ep_id, decision_min, start_min):
+    """
+Find the 'closest backward' snapshot for decision_min and check
+whether start_min belongs to the current (or alternatively next) window.
+Returns (inside_bool, used_kind, wl, wu) or (False, None, None, None).
+"""
+    try:
+        ep_id = int(ep_id)
+    except Exception:
+        return (False, None, None, None)
+
+    records = wtl.get(ep_id, [])
+    if not records:
+        return (False, None, None, None)
+
+    d = float(decision_min)
+    
+    prior = [r for r in records if r["anchor"] <= d]
+    if not prior:
+        
+        candidate = sorted(records, key=lambda r: abs(r["anchor"] - d))[0]
+        cand_list = [candidate]
+    else:
+        max_anchor = max(r["anchor"] for r in prior)
+        cand_list = [r for r in prior if r["anchor"] == max_anchor]
+
+    
+    start_val = float(start_min)
+    current_first = [r for r in cand_list if r["kind"] == "current"]
+    next_first = [r for r in cand_list if r["kind"] == "next"]
+
+    for r in current_first + next_first + cand_list:
+        if r["wl"] <= start_val < r["wu"]:
+            return (True, r["kind"], r["wl"], r["wu"])
+
+    return (False, None, None, None)
+
+# --------------- core ------------------
+def analyze(path, topN=15, idle_threshold=180.0, want_kpis=True):
+    # Existing aggregates
+    assigns_by_machine = defaultdict(list)     # "prov/mach" -> rows
+    assigns_by_provider = defaultdict(list)    # prov -> rows
+    all_assigns_times = []                     # (start_min, end_min)
+    overlaps = []
+    window_rolls = []
     episodes = set()
+    windows_timeline = defaultdict(list)       # see helpers above
+    timeline_marks = []                        # (decision_min_rounded, "assign")
 
-    # We’ll also track window intervals over time to do a sanity check.
-    # This is optional because not every step logs window.
-    # We will map episode_id -> list of known windows [wl,wu) in chronological order.
-    windows_timeline = defaultdict(list)
+    # New aggregates
+    snap_count = 0
+    valid_actions_sum = Counter()
+    elig_hist_list = []
+    slots_cur_totals = Counter()
+    slots_next_totals = Counter()
+    lags = []
+    bucket_counts = Counter()
+    bias_seen = 0
+    beta_vals = []
+    beta_applied_vals = []
+    selected_biased_true = 0
 
-    # For stall detection: track decision times and whether an assign happened around them.
-    # We’ll build an ordered list of event times & labels.
-    timeline_marks = []   # (time_min, label) label in {"assign","noop","roll"}
+    
+    batches = defaultdict(list)  # key=(ep_id, decision_min_rounded) -> list of assign rows
 
+    
+    softfix_index = defaultdict(list)  # op_id -> list of {mode, mach, wl, wu}
+    softfix_stats = Counter({
+        "soft_total": 0, "soft_hit": 0, "soft_miss": 0,
+        "hard_total": 0, "hard_hit": 0, "hard_miss": 0
+    })
+
+    #  windows per episode for each key
+    machine_windows = defaultdict(lambda: defaultdict(list))   
+    provider_windows = defaultdict(lambda: defaultdict(list))  
+    # --- pass 1: parse 
     for ev in load_jsonl(path):
         et = ev.get("type", "")
+
         if et == "episode_start":
             ep = ev.get("episode_id")
             if ep is not None:
                 episodes.add(int(ep))
-            # window presence
             win = ev.get("window")
-            if win and isinstance(win, list) and len(win) == 2:
-                windows_timeline[int(ev.get("episode_id", -1))].append(tuple(map(float, win)))
+            now = ev.get("now_min", ev.get("now"))
+            if isinstance(win, list) and len(win) == 2:
+                add_window_record(windows_timeline, ep, now, win[0], win[1], "episode")
 
         elif et == "window_roll":
             window_rolls.append((float(ev.get("from", -inf)), float(ev.get("to", -inf))))
-            timeline_marks.append((float(ev.get("to", -inf)), "roll"))
+            timeline_marks.append((round_decision(ev.get("to")), "roll"))
 
         elif et == "noop":
-            # store window for sanity
             win = ev.get("window")
-            if win and isinstance(win, list) and len(win) == 2:
-                windows_timeline[int(ev.get("episode_id", -1))].append(tuple(map(float, win)))
-            # timeline
-            timeline_marks.append((float(ev.get("to_min", ev.get("to", 0.0))), "noop"))
+            to_min = ev.get("to_min", ev.get("to"))
+            ep = ev.get("episode_id")
+            if isinstance(win, list) and len(win) == 2:
+                add_window_record(windows_timeline, ep, to_min, win[0], win[1], "noop")
+            timeline_marks.append((round_decision(to_min), "noop"))
+
+        elif et == "availability_snapshot":
+            snap_count += 1
+            vaw = ev.get("valid_actions_per_window", {}) or {}
+            valid_actions_sum["current"] += max(0, int(vaw.get("current", 0)))
+            valid_actions_sum["next"]    += max(0, int(vaw.get("next", 0)))
+            valid_actions_sum["later"]   += max(0, int(vaw.get("later", 0)))
+
+            eh = ev.get("eligible_machines_per_op") or {}
+            elig_hist_list.append({
+                "min": float(eh.get("min", 0.0)),
+                "mean": float(eh.get("mean", 0.0)),
+                "max": float(eh.get("max", 0.0)),
+            })
+
+            for m, c in (ev.get("slots_per_machine_current") or {}).items():
+                slots_cur_totals[m] += int(c)
+            for m, c in (ev.get("slots_per_machine_next") or {}).items():
+                slots_next_totals[m] += int(c)
+
+            
+            ep = ev.get("episode_id")
+            now = ev.get("now_min", ev.get("now"))
+            cw = ev.get("current_window") or ev.get("current") or ev.get("current_window".upper(), None)
+            nw = ev.get("next_window") or ev.get("next") or ev.get("next_window".upper(), None)
+            if isinstance(cw, list) and len(cw) == 2:
+                add_window_record(windows_timeline, ep, now, cw[0], cw[1], "current")
+            if isinstance(nw, list) and len(nw) == 2:
+                add_window_record(windows_timeline, ep, now, nw[0], nw[1], "next")
+
+        elif et == "policy_bias":
+            bias_seen += 1
+            beta_vals.append(float(ev.get("beta", 0.0)))
+            beta_applied_vals.append(float(ev.get("mean_beta_applied", 0.0)))
+            if bool(ev.get("selected_biased", False)):
+                selected_biased_true += 1
+
+        elif et == "fix":
+            if ev.get("scope") == "op2mach":
+                op_id = ev.get("op")
+                mode = str(ev.get("mode", "soft")).lower()
+                mach = ev.get("machine")
+                tw = ev.get("target_window") or []
+                if op_id and mach and isinstance(tw, list) and len(tw) == 2:
+                    wl, wu = float(tw[0]), float(tw[1])
+                    # store
+                    softfix_index[op_id].append({"mode": mode, "mach": mach, "wl": wl, "wu": wu})
+                    # count totals 
+                    if mode in ("soft", "advisory"):
+                        softfix_stats["soft_total"] += 1
+                    elif mode in ("hard", "sticky"):
+                        softfix_stats["hard_total"] += 1
 
         elif et == "assign":
             provider = ev.get("provider", "UNKprov")
@@ -81,11 +262,14 @@ def analyze(path, topN=15, idle_threshold=180.0):
             s_min    = ev.get("start_min", ev.get("start"))
             e_min    = ev.get("end_min",   ev.get("end"))
             d_min    = ev.get("decision_min", None)
+            ep_id    = ev.get("episode_id")
 
             if s_min is None or e_min is None:
                 continue
             s_min = float(s_min); e_min = float(e_min)
             d_min = float(d_min) if d_min is not None else s_min
+            d_min_r = round_decision(d_min)
+            ep_id_i = int(ep_id) if ep_id is not None else -1
 
             key = f"{provider}/{machine}"
             row = {
@@ -93,23 +277,40 @@ def analyze(path, topN=15, idle_threshold=180.0):
                 "end": e_min,
                 "part": part,
                 "op_id": op_id,
-                "decision": d_min,
+                "decision": d_min_r,
                 "provider": provider,
                 "machine": machine,
-                "episode_id": ev.get("episode_id"),
+                "episode_id": ep_id_i,
                 "idle_before": float(ev.get("idle_before_min", 0.0)),
             }
             assigns_by_machine[key].append(row)
             assigns_by_provider[provider].append(row)
             all_assigns_times.append((s_min, e_min))
-            timeline_marks.append((d_min, "assign"))
+            timeline_marks.append((d_min_r, "assign"))
 
-            # store window snapshot if present
+            # batch grouping
+            batches[(ep_id_i, d_min_r)].append({
+                "machine": machine,
+                "start": s_min,
+                "end": e_min,
+                "lag": float(ev.get("lag_to_start_min", 0.0))
+            })
+
+            lag = ev.get("lag_to_start_min")
+            if lag is not None:
+                try:
+                    lags.append(float(lag))
+                except Exception:
+                    pass
+            wb = ev.get("window_bucket")
+            if wb:
+                bucket_counts[str(wb)] += 1
+
             win = ev.get("window")
-            if win and isinstance(win, list) and len(win) == 2:
-                windows_timeline[int(ev.get("episode_id", -1))].append(tuple(map(float, win)))
+            if isinstance(win, list) and len(win) == 2:
+                add_window_record(windows_timeline, ep_id_i, d_min_r, win[0], win[1], "assign_win")
 
-    # --- Global summary ---
+    # -------- Global summary --------
     if all_assigns_times:
         global_first_start = min(s for s, _ in all_assigns_times)
         global_last_end    = max(e for _, e in all_assigns_times)
@@ -119,8 +320,26 @@ def analyze(path, topN=15, idle_threshold=180.0):
         global_last_end    = None
         global_makespan    = 0.0
 
-    # --- Per-machine analysis: overlaps, idle gaps, busy time, utilization ---
-    machine_table = []  # list of dict rows
+    # -------- Window consistency (strict) --------
+    window_samples_strict = 0
+    window_inside_strict = 0
+    for prov, rows in assigns_by_provider.items():
+        for r in rows:
+            ep_id = r.get("episode_id")
+            d = r.get("decision")
+            s = r.get("start")
+            if d is None or ep_id is None:
+                continue
+            inside, used_kind, wl, wu = pick_window_for_decision(windows_timeline, ep_id, d, s)
+            if used_kind is not None:
+                window_samples_strict += 1
+                if inside:
+                    window_inside_strict += 1
+
+    # -------- Per-machine (busy/util/idle/overlaps)
+    machine_table = []
+    
+    machine_mkspan_sum_by_provider = Counter()
 
     for mkey, rows in assigns_by_machine.items():
         rows_sorted = sorted(rows, key=lambda r: (r["start"], r["end"]))
@@ -130,6 +349,12 @@ def analyze(path, topN=15, idle_threshold=180.0):
         first_start = rows_sorted[0]["start"] if rows_sorted else None
         last_end = rows_sorted[-1]["end"] if rows_sorted else None
         busy = 0.0
+
+        # windows για working-window utilization
+        ep_ids_here = sorted({r["episode_id"] for r in rows_sorted})
+        for ep in ep_ids_here:
+            for rec in windows_timeline.get(ep, []):
+                machine_windows[mkey][ep].append((rec["wl"], rec["wu"]))
 
         for r in rows_sorted:
             s, e = r["start"], r["end"]
@@ -144,7 +369,6 @@ def analyze(path, topN=15, idle_threshold=180.0):
                         "part": r["part"],
                         "op_id": r["op_id"]
                     })
-                    # extend prev_end to max(prev_end, e) so we keep consistent scan
                     prev_end = max(prev_end, e)
                 else:
                     idle_gaps.append(max(0.0, s - prev_end))
@@ -152,7 +376,6 @@ def analyze(path, topN=15, idle_threshold=180.0):
             else:
                 prev_end = e
 
-        # makespan & utilization for this machine
         if first_start is not None and last_end is not None and last_end > first_start:
             mkspan = last_end - first_start
             util = (busy / mkspan) if mkspan > 1e-9 else 0.0
@@ -160,29 +383,76 @@ def analyze(path, topN=15, idle_threshold=180.0):
             mkspan = 0.0
             util = 0.0
 
+        # working-window utilization
+        ww_intervals = []
+        for ep, segs in machine_windows[mkey].items():
+            # Constraints at [first_start,last_end]
+            clipped = []
+            for (wl, wu) in segs:
+                L = max(wl, first_start) if first_start is not None else wl
+                R = min(wu, last_end)    if last_end is not None else wu
+                if R > L:
+                    clipped.append((L, R))
+            ww_intervals.extend(clipped)
+        ww_total = interval_union_length(ww_intervals)
+        util_working = (busy / ww_total) if ww_total > 1e-9 else 0.0
+
         idle_mean = mean(idle_gaps) if idle_gaps else 0.0
         idle_med  = median(idle_gaps) if idle_gaps else 0.0
-        if idle_gaps:
-            igs = sorted(idle_gaps)
-            p90 = igs[int(0.9 * (len(igs)-1))]
-        else:
-            p90 = 0.0
+        p90 = pctl(idle_gaps, 90) if idle_gaps else 0.0
+
+        # avg op duration (busy/assigns)
+        assigns_cnt = len(rows)
+        avg_op_dur = (busy / assigns_cnt) if assigns_cnt > 0 else 0.0
 
         machine_table.append({
             "machine": mkey,
-            "assigns": len(rows),
+            "assigns": assigns_cnt,
             "busy_min": busy,
             "first_start_min": first_start,
             "last_end_min": last_end,
             "makespan_min": mkspan,
             "utilization": util,
+            "utilization_working": util_working,
             "overlaps": n_overlaps,
             "idle_mean_min": idle_mean,
             "idle_median_min": idle_med,
-            "idle_p90_min": p90
+            "idle_p90_min": p90,
+            "avg_op_dur_min": avg_op_dur
         })
 
-    # --- Per-provider summary ---
+        # Sum makespan per provider
+        prov = mkey.split("/", 1)[0] if "/" in mkey else mkey
+        machine_mkspan_sum_by_provider[prov] += mkspan
+    
+    def _any_assignment_matches(op_id, mach, wl, wu):
+        for rows in assigns_by_machine.values():
+            for r in rows:
+                if r.get("op_id") == op_id and r.get("machine") == mach:
+                    s = r.get("start", None)
+                    if s is not None and wl <= float(s) < wu:
+                        return True
+        return False
+
+    soft_hits = 0
+    hard_hits = 0
+    for op_id, recs in softfix_index.items():
+        for rec in recs:
+            mode = rec["mode"].lower()
+            mach = rec["mach"]
+            wl, wu = float(rec["wl"]), float(rec["wu"])
+            hit = _any_assignment_matches(op_id, mach, wl, wu)
+            if mode in ("soft", "advisory"):
+                if hit: soft_hits += 1
+            elif mode in ("hard", "sticky"):
+                if hit: hard_hits += 1
+
+    softfix_stats["soft_hit"] = soft_hits
+    softfix_stats["hard_hit"] = hard_hits
+    softfix_stats["soft_miss"] = max(0, softfix_stats["soft_total"] - softfix_stats["soft_hit"])
+    softfix_stats["hard_miss"] = max(0, softfix_stats["hard_total"] - softfix_stats["hard_hit"])
+
+    # -------- Per-provider
     provider_table = []
     for prov, rows in assigns_by_provider.items():
         if not rows:
@@ -192,6 +462,22 @@ def analyze(path, topN=15, idle_threshold=180.0):
         busy  = sum(r["end"] - r["start"] for r in rows)
         mk    = last - first if last > first else 0.0
         util  = (busy / mk) if mk > 1e-9 else 0.0
+
+        # working-window για provider 
+        eps = sorted({r["episode_id"] for r in rows})
+        ww_intervals = []
+        for ep in eps:
+            for rec in windows_timeline.get(ep, []):
+                L = max(rec["wl"], first)
+                R = min(rec["wu"], last)
+                if R > L:
+                    ww_intervals.append((L, R))
+        ww_total = interval_union_length(ww_intervals)
+        util_working = (busy / ww_total) if ww_total > 1e-9 else 0.0
+
+        cap_sum_mkspans = float(machine_mkspan_sum_by_provider.get(prov, 0.0))
+        util_cap_sum_mkspans = (busy / cap_sum_mkspans) if cap_sum_mkspans > 1e-9 else 0.0
+
         provider_table.append({
             "provider": prov,
             "assigns": len(rows),
@@ -199,71 +485,58 @@ def analyze(path, topN=15, idle_threshold=180.0):
             "first_start_min": first,
             "last_end_min": last,
             "makespan_min": mk,
-            "utilization": util
+            "utilization": util,                     # busy / (last-first)
+            "utilization_working": util_working,     # busy / union(windows)
+            "util_sum_machine_mkspans": util_cap_sum_mkspans,
+            "capacity_sum_machine_mkspans": cap_sum_mkspans,
+            "capacity_union_windows": ww_total
         })
 
-    # --- Window sanity (optional, best-effort) ---
-    # If you want a strict check “start is within any known window at that time”, you need
-    # a precise window timeline. We only print a coarse metric here.
-    window_samples = 0
-    window_outside = 0
-    for ep_id, wins in windows_timeline.items():
-        # deduplicate / sort unique windows
-        uniq = []
-        for wl, wu in wins:
-            if not uniq or uniq[-1] != (wl, wu):
-                uniq.append((wl, wu))
-        uniq.sort()
-        if ep_id is None:
-            continue
-        # check assigns of this episode (approximate: filter by matching ep_id)
-        for mkey, rows in assigns_by_machine.items():
-            for r in rows:
-                if r.get("episode_id") != ep_id:
-                    continue
-                s = r["start"]
-                window_samples += 1
-                inside = any((wl <= s < wu) for (wl, wu) in uniq)
-                if not inside:
-                    window_outside += 1
-
-    # --- Stall detection ---
-    # We take the decision timeline and look for large gaps between consecutive 'assign' marks.
-    # If next assign is > idle_threshold minutes later, we flag a potential stall.
+    # -------- Stalls --------
     stalls = []
-    assign_times = sorted(t for (t, lbl) in timeline_marks if lbl == "assign")
+    assign_times = sorted({t for (t, lbl) in timeline_marks if lbl == "assign" and t is not None})
     for a, b in zip(assign_times, assign_times[1:]):
         if (b - a) > idle_threshold:
             stalls.append((a, b, b - a))
 
-    # === Printing ===
+    # ================= Printing =================
     print("=== GLOBAL ===")
     print(f"Episodes: {len(episodes)}")
     print(f"Window rolls: {len(window_rolls)}")
-    print(f"Total assignments: {sum(len(v) for v in assigns_by_machine.values())}")
-    if global_first_start is not None:
+    total_assigns = sum(len(v) for v in assigns_by_machine.values())
+    print(f"Total assignments: {total_assigns}")
+    if all_assigns_times:
         print(f"Global first start: {global_first_start:.1f} min")
         print(f"Global last end   : {global_last_end:.1f} min")
         print(f"Global makespan   : {global_makespan:.1f} min")
     else:
         print("No assignments in log.")
 
-    if window_samples > 0:
-        print(f"\nWindow consistency: {window_samples - window_outside}/{window_samples} "
-              f"({100.0 * (window_samples - window_outside) / max(1, window_samples):.1f}%) "
-              f"assign starts fall within a known window snapshot.")
+    # ---- Window consistency (strict)
+    print("\nWindow consistency (STRICT, by decision-local snapshot):")
+    if window_samples_strict > 0:
+        ok = window_inside_strict
+        ws = window_samples_strict
+        print(f"  {ok}/{ws} ({pct(ok, ws):.1f}%) assign starts fall inside the nearest snapshot window.")
     else:
-        print("\nWindow consistency: no window snapshots to compare.")
+        print("  no decision-local snapshots to compare.")
 
+    # ---- Machines ----
     print("\n=== MACHINES (top by assigns) ===")
     machine_table.sort(key=lambda r: (-r["assigns"], r["machine"]))
-    header = f"{'machine':35} {'assigns':>7} {'busy_min':>10} {'mkspan':>9} {'util%':>7} {'overlaps':>9} {'idle_mean':>10} {'idle_p90':>9}"
-    print(header)
-    print("-"*len(header))
+    header = (
+        f"{'machine':35} {'assigns':>7} {'busy_min':>10} {'mkspan':>9} "
+        f"{'util%':>7} {'util_work%':>11} {'overlaps':>9} {'idle_mean':>10} {'idle_p90':>9} {'avg_dur':>8}"
+    )
+    print(header); print("-"*len(header))
     for row in machine_table[:topN]:
         util_pct = 100.0 * row["utilization"]
-        print(f"{row['machine'][:35]:35} {row['assigns']:7d} {row['busy_min']:10.1f} {row['makespan_min']:9.1f} "
-              f"{util_pct:7.1f} {row['overlaps']:9d} {row['idle_mean_min']:10.1f} {row['idle_p90_min']:9.1f}")
+        util_work_pct = 100.0 * row["utilization_working"]
+        print(
+            f"{row['machine'][:35]:35} {row['assigns']:7d} {row['busy_min']:10.1f} {row['makespan_min']:9.1f} "
+            f"{util_pct:7.1f} {util_work_pct:11.1f} {row['overlaps']:9d} {row['idle_mean_min']:10.1f} "
+            f"{row['idle_p90_min']:9.1f} {row['avg_op_dur_min']:8.1f}"
+        )
 
     if overlaps:
         print(f"\nConflicts/overlaps: {len(overlaps)}")
@@ -273,17 +546,29 @@ def analyze(path, topN=15, idle_threshold=180.0):
     else:
         print("\nConflicts/overlaps: 0")
 
+    # ---- Providers ----
     print("\n=== PROVIDERS (by assigns) ===")
     provider_table.sort(key=lambda r: (-r["assigns"], r["provider"]))
-    ph = f"{'provider':20} {'assigns':>7} {'busy_min':>10} {'mkspan':>9} {'util%':>7}"
-    print(ph)
-    print("-"*len(ph))
+    if want_kpis:
+        ph = (f"{'provider':20} {'assigns':>7} {'busy_min':>10} {'mkspan':>9} "
+              f"{'util%':>7} {'util_work%':>11} {'util_sum_mk%':>12}")
+    else:
+        ph = (f"{'provider':20} {'assigns':>7} {'busy_min':>10} {'mkspan':>9} "
+              f"{'util%':>7} {'util_work%':>11}")
+    print(ph); print("-"*len(ph))
     for row in provider_table[:topN]:
         util_pct = 100.0 * row["utilization"]
-        print(f"{row['provider'][:20]:20} {row['assigns']:7d} {row['busy_min']:10.1f} {row['makespan_min']:9.1f} {util_pct:7.1f}")
+        util_work_pct = 100.0 * row["utilization_working"]
+        if want_kpis:
+            util_sum_mk_pct = 100.0 * row["util_sum_machine_mkspans"]
+            print(f"{row['provider'][:20]:20} {row['assigns']:7d} {row['busy_min']:10.1f} "
+                  f"{row['makespan_min']:9.1f} {util_pct:7.1f} {util_work_pct:11.1f} {util_sum_mk_pct:12.1f}")
+        else:
+            print(f"{row['provider'][:20]:20} {row['assigns']:7d} {row['busy_min']:10.1f} "
+                  f"{row['makespan_min']:9.1f} {util_pct:7.1f} {util_work_pct:11.1f}")
 
-    # Stalls
-    print(f"\n=== STALLS (>{idle_threshold} min between assigns) ===")
+    # ---- STALLS 
+    print(f"\n=== STALLS (>{idle_threshold} min between decision instants with assigns) ===")
     if stalls:
         for (a, b, gap) in stalls[:10]:
             print(f"  gap={gap:.1f} min between decision {a:.1f} → {b:.1f}")
@@ -292,8 +577,154 @@ def analyze(path, topN=15, idle_threshold=180.0):
     else:
         print("  none")
 
+    # ---- SCHEDULING HORIZON 
+    print("\n=== SCHEDULING HORIZON ===")
+    if lags:
+        print(f"lag_to_start_min: mean={mean(lags):.1f}  median={median(lags):.1f}  p90={pctl(lags,90):.1f}")
+    else:
+        print("lag_to_start_min: (no data)")
+    totb = sum(bucket_counts.values())
+    if totb:
+        print("window_bucket distribution:", ", ".join(
+            f"{k}:{bucket_counts[k]} ({pct(bucket_counts[k], totb):.1f}%)"
+            for k in ["current","next","later"] if k in bucket_counts
+        ))
+    else:
+        print("window_bucket distribution: (no data)")
+
+    # ---- AVAILABILITY SNAPSHOTS 
+    print("\n=== AVAILABILITY SNAPSHOTS ===")
+    print(f"snapshots: {snap_count}")
+    if snap_count:
+        ca = valid_actions_sum["current"] / snap_count
+        na = valid_actions_sum["next"] / snap_count
+        la = valid_actions_sum["later"] / snap_count
+        print(f"avg valid actions per window  current={ca:.1f}  next={na:.1f}  later={la:.1f}")
+
+        if elig_hist_list:
+            avg_min  = mean(r["min"]  for r in elig_hist_list)
+            avg_mean = mean(r["mean"] for r in elig_hist_list)
+            avg_max  = mean(r["max"]  for r in elig_hist_list)
+            print(f"eligible machines per op (avg over snapshots): min={avg_min:.2f}  mean={avg_mean:.2f}  max={avg_max:.2f}")
+
+        if slots_cur_totals:
+            top_cur = slots_cur_totals.most_common(10)
+            print("top machines by slots in CURRENT window:")
+            for m, c in top_cur:
+                print(f"  {m:30} {c}")
+        if slots_next_totals:
+            top_next = slots_next_totals.most_common(10)
+            print("top machines by slots in NEXT window:")
+            for m, c in top_next:
+                print(f"  {m:30} {c}")
+    else:
+        print("(no snapshots)")
+
+    # ---- POLICY BIAS 
+    print("\n=== POLICY BIAS ===")
+    if bias_seen:
+        print(f"events: {bias_seen},  mean(beta)={mean(beta_vals):.3f},  mean(mean_beta_applied)={mean(beta_applied_vals):.3f}, "
+              f"selected_biased={selected_biased_true}/{bias_seen} ({pct(selected_biased_true,bias_seen):.1f}%)")
+    else:
+        print("no bias events")
+
+    # ---- SOFT-FIX SUMMARY
+    print("\n=== SOFT/HARD SUMMARY ===")
+    sft_tot = softfix_stats["soft_total"]
+    sft_hit = softfix_stats["soft_hit"]
+    sft_mis = softfix_stats["soft_miss"]
+    hrd_tot = softfix_stats["hard_total"]
+    hrd_hit = softfix_stats["hard_hit"]
+    hrd_mis = softfix_stats["hard_miss"]
+
+    def fmt_rate(h, t):
+        return f"{(100.0*h/t):.1f}%" if t > 0 else "n/a"
+
+    print(f"soft: total={sft_tot}  hit={sft_hit}  miss={sft_mis}  hit_rate={fmt_rate(sft_hit, sft_tot)}")
+    print(f"hard: total={hrd_tot}  hit={hrd_hit}  miss={hrd_mis}  hit_rate={fmt_rate(hrd_hit, hrd_tot)}")
+
+    # ---- BATCHES 
+    print("\n=== BATCHES (assigns per decision time) ===")
+    if batches:
+        batch_sizes = [len(v) for v in batches.values()]
+        print(f"decisions with assigns: {len(batches)}")
+        print(f"batch size: mean={mean(batch_sizes):.1f}  median={median(batch_sizes):.1f}  p90={pctl(batch_sizes,90):.1f}  max={max(batch_sizes)}")
+
+        mach_counts = []
+        span_vals = []
+        lag_means = []
+        for key, rows in batches.items():
+            mach_counts.append(len(set(r["machine"] for r in rows)))
+            start0 = min(r["start"] for r in rows)
+            end1   = max(r["end"]   for r in rows)
+            span_vals.append(end1 - start0)
+            lag_means.append(mean(r["lag"] for r in rows) if rows else 0.0)
+
+        print(f"machines per batch: mean={mean(mach_counts):.2f}  median={median(mach_counts):.1f}  max={max(mach_counts)}")
+        print(f"batch time span (last_end - first_start): mean={mean(span_vals):.1f}  median={median(span_vals):.1f}  p90={pctl(span_vals,90):.1f}")
+        print(f"lag_to_start_min per batch (mean of rows): mean={mean(lag_means):.1f}  median={median(lag_means):.1f}")
+    else:
+        print("no batches observed")
+
+    # ---- KPIs 
+    if want_kpis:
+        print("\n=== KPIs ===")
+
+        # 1) Gini  (assigns & busy)
+        assigns_per_machine = [r["assigns"] for r in machine_table]
+        busy_per_machine    = [r["busy_min"] for r in machine_table]
+        g_assigns = gini(assigns_per_machine)
+        g_busy    = gini(busy_per_machine)
+        print(f"Gini(assigns across machines): {g_assigns:.3f}")
+        print(f"Gini(busy_min across machines): {g_busy:.3f}")
+
+        # per provider
+        by_provider_machines = defaultdict(list)
+        for r in machine_table:
+            prov = r["machine"].split("/", 1)[0] if "/" in r["machine"] else r["machine"]
+            by_provider_machines[prov].append(r)
+        for prov, mrows in by_provider_machines.items():
+            g_a = gini([mr["assigns"] for mr in mrows])
+            g_b = gini([mr["busy_min"] for mr in mrows])
+            print(f"  Provider {prov}: Gini(assigns)={g_a:.3f}, Gini(busy)={g_b:.3f}")
+
+        # 2) Avg op duration per machine
+        avg_durs = [r["avg_op_dur_min"] for r in machine_table if r["assigns"] > 0]
+        if avg_durs:
+            print(f"Avg operation duration per machine (min): mean={mean(avg_durs):.1f}  median={median(avg_durs):.1f}  p90={pctl(avg_durs,90):.1f}")
+        else:
+            print("Avg operation duration per machine: (no data)")
+
+        # 3) Window width stats (current/next)
+        current_widths = []
+        next_widths = []
+        for ep, recs in windows_timeline.items():
+            for r in recs:
+                if r["wu"] > r["wl"]:
+                    w = r["wu"] - r["wl"]
+                    if r["kind"] == "current":
+                        current_widths.append(w)
+                    elif r["kind"] == "next":
+                        next_widths.append(w)
+        def wstats(ws):
+            if not ws: return "count=0"
+            return f"count={len(ws)}  mean={mean(ws):.1f}  median={median(ws):.1f}  p90={pctl(ws,90):.1f}"
+        print("Window widths (min):")
+        print(f"  current: {wstats(current_widths)}")
+        print(f"  next   : {wstats(next_widths)}")
+
+        # 4) Provider capacity utilizations: sum(machine makespans) vs union(windows)
+        print("\nProvider capacity utilizations:")
+        for row in sorted(provider_table, key=lambda r: (-r["assigns"], r["provider"])):
+            util_sum_mk = 100.0 * row["util_sum_machine_mkspans"]
+            util_work   = 100.0 * row["utilization_working"]
+            print(f"  {row['provider']}: util_sum(machine_mkspans)={util_sum_mk:.1f}%  util_union(windows)={util_work:.1f}%  "
+                  f"(cap_sum_mkspans={row['capacity_sum_machine_mkspans']:.1f}m, cap_union_windows={row['capacity_union_windows']:.1f}m)")
+
     return machine_table, provider_table
 
+
+# --------------- csv -------------------
 def maybe_write_csv(rows, path, columns):
     if not path:
         return
@@ -307,13 +738,16 @@ def maybe_write_csv(rows, path, columns):
 
 def main():
     args = parse_args()
-    mtab, ptab = analyze(args.path, topN=args.top, idle_threshold=args.idle_threshold)
+    mtab, ptab = analyze(args.path, topN=args.top, idle_threshold=args.idle_threshold, want_kpis=True)
     if args.csv:
         cols = ["machine", "assigns", "busy_min", "first_start_min", "last_end_min",
-                "makespan_min", "utilization", "overlaps", "idle_mean_min", "idle_median_min", "idle_p90_min"]
+                "makespan_min", "utilization", "utilization_working",
+                "overlaps", "idle_mean_min", "idle_median_min", "idle_p90_min", "avg_op_dur_min"]
         maybe_write_csv(mtab, args.csv, cols)
     if args.providers_csv:
-        pcols = ["provider", "assigns", "busy_min", "first_start_min", "last_end_min", "makespan_min", "utilization"]
+        pcols = ["provider", "assigns", "busy_min", "first_start_min", "last_end_min",
+                 "makespan_min", "utilization", "utilization_working",
+                 "util_sum_machine_mkspans", "capacity_sum_machine_mkspans", "capacity_union_windows"]
         maybe_write_csv(ptab, args.providers_csv, pcols)
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# FJSP_Spanish_Pilot/environment/calendar_slots.py  (ή όπου είναι ο κώδικας Calendar)
+# FJSP_Spanish_Pilot/environment/calendar_slots.py  
 from typing import List, Tuple, Dict
 import bisect
 
@@ -112,6 +112,14 @@ class SlotManager:
         self.machine = machine
         self.calendar = Calendar(machine.windows)
         self.slots: Dict[str, Slot] = {}
+        self._serial = 0
+        
+    @staticmethod
+    def _quantize_min_to_ms(x: float) -> int:
+        return int(round(x * 1000))
+
+    def _make_slot_id(self,mid: str, l: float, u: float) -> str:
+        return f"{mid}#{self._quantize_min_to_ms(l)}_{self._quantize_min_to_ms(u)}"
 
     def is_free(self, start: Time, end: Time) -> bool:
         return self.calendar.is_free(start, end)
@@ -123,11 +131,20 @@ class SlotManager:
         self.slots.clear()
         gaps = self.calendar.free_gaps(now)
         out: List[Slot] = []
-        for i, (l, u) in enumerate(gaps):
-            sid = f"{self.machine.mid}#S{i}"
+        seen: set[str] = set()
+
+        for (l, u) in gaps:
+            base_sid = self._make_slot_id(self.machine.mid, l, u)
+            sid = base_sid
+            while sid in seen or sid in self.slots:
+                sid = f"{base_sid}__{self._serial}"
+                self._serial += 1
+
             s = Slot(sid=sid, machine_id=self.machine.mid, start=l, end=u)
             self.slots[sid] = s
             out.append(s)
+            seen.add(sid)
+
         return out
 
     def book(self, start: Time, end: Time):
@@ -156,13 +173,26 @@ class SlotRefresher:
             for s in slots:
                 self.graph.slots[s.sid] = s
 
+
     def book_and_refresh_machine(self, mid: str, start: Time, end: Time):
         self.ensure_manager(mid)
         mgr = self.managers[mid]
+
+        # pro-book guard 
+        if not mgr.is_free(start, end):
+            raise ValueError(f"book_and_refresh_machine: interval not free for {mid} [{start},{end})")
+
         mgr.book(start, end)
+
+        #  post-book sanity 
+        if mgr.is_free(start, end):
+            raise RuntimeError(f"post-book: interval still reported free for {mid} [{start},{end})")
+
         slots = mgr.refresh_slots(end)
+
         self.graph.machine_slots[mid] = [s.sid for s in slots]
-        # replace slots of this machine
+
+        # replace only this machine's slots
         to_drop = [sid for sid, s in list(self.graph.slots.items()) if s.machine_id == mid]
         for sid in to_drop:
             self.graph.slots.pop(sid, None)

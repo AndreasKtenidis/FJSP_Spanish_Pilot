@@ -1,0 +1,391 @@
+{
+  "2025-11": {
+    "counts": {
+      "assigns": 2966,
+      "noops": 0,
+      "arrivals": 0
+    },
+    "lag_to_start": {
+      "mean": 220.8856357016592,
+      "median": 222.31162100460625,
+      "p90": 325.70277715637076,
+      "n": 2966
+    },
+    "window_consistency": {
+      "ok": 2966,
+      "total": 2966,
+      "rate": 1.0
+    },
+    "bucket_mix": {
+      "current": 2966,
+      "next": 0,
+      "later": 0,
+      "unknown": 0
+    },
+    "batches": {
+      "num_batches": 26,
+      "size": {
+        "mean": 114.07692307692308,
+        "median": 49.5,
+        "p90": 377.0
+      },
+      "machines_per_batch_mean": 5.038461538461538,
+      "time_span_mean": 160.39124537248716
+    },
+    "policy_bias": {
+      "events": 2966,
+      "mean_beta": 1.5,
+      "mean_mean_beta_applied": 0.0,
+      "selected_biased_rate": 0.0,
+      "selected_biased_true": 0
+    },
+    "utilization": {
+      "machines": [
+        {
+          "machine": "URA/URA_Machine_2",
+          "assigns": 117,
+          "busy_min": 1166.6565620475324,
+          "first_start_min": 553.0,
+          "last_end_min": 2159.209071683343,
+          "makespan_min": 1606.2090716833432,
+          "utilization": 0.7263416591370948,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 3.7892457727225066,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 9.971423607243866
+        },
+        {
+          "machine": "Techniker/Techniker_Machine_2",
+          "assigns": 199,
+          "busy_min": 1126.4917963547064,
+          "first_start_min": 578.0,
+          "last_end_min": 2219.403664061701,
+          "makespan_min": 1641.403664061701,
+          "utilization": 0.6862978443505906,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 2.600564988419164,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 5.6607627957522935
+        },
+        {
+          "machine": "URA/URA_Machine_3",
+          "assigns": 98,
+          "busy_min": 964.3157397816511,
+          "first_start_min": 553.0,
+          "last_end_min": 2224.9470983696096,
+          "makespan_min": 1671.9470983696096,
+          "utilization": 0.5767621121039048,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 7.295168645236686,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 9.839956528384196
+        },
+        {
+          "machine": "Erreka/Erreka_Machine_6",
+          "assigns": 245,
+          "busy_min": 600.4220149597027,
+          "first_start_min": 601.891769713312,
+          "last_end_min": 1830.975996797611,
+          "makespan_min": 1229.084227084299,
+          "utilization": 0.48851169165522257,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 2.576484475920477,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 2.4507021018763373
+        },
+        {
+          "machine": "URA/URA_Machine_6",
+          "assigns": 64,
+          "busy_min": 621.4347917331102,
+          "first_start_min": 643.025215323318,
+          "last_end_min": 2226.4724732416444,
+          "makespan_min": 1583.4472579183264,
+          "utilization": 0.3924568934175157,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 15.270039145797083,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 9.709918620829846
+        },
+        {
+          "machine": "URA/URA_Machine_5",
+          "assigns": 98,
+          "busy_min": 847.6105112037593,
+          "first_start_min": 643.025215323318,
+          "last_end_min": 1945.542282790464,
+          "makespan_min": 1302.517067467146,
+          "utilization": 0.6507481033258238,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 4.689758311993677,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 8.649086849017952
+        },
+        {
+          "machine": "Techniker/Techniker_Machine_1",
+          "assigns": 136,
+          "busy_min": 827.3930021849758,
+          "first_start_min": 619.783539426624,
+          "last_end_min": 2223.027945152443,
+          "makespan_min": 1603.244405725819,
+          "utilization": 0.5160741551506611,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 5.747047433635876,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 6.083772074889528
+        },
+        {
+          "machine": "URA/URA_Machine_1",
+          "assigns": 68,
+          "busy_min": 625.294364532444,
+          "first_start_min": 637.783539426624,
+          "last_end_min": 1926.0578179581862,
+          "makespan_min": 1288.2742785315622,
+          "utilization": 0.48537363118449045,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 9.895222597001766,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 9.195505360771236
+        },
+        {
+          "machine": "URA/URA_Machine_4",
+          "assigns": 91,
+          "busy_min": 1425.9718216727053,
+          "first_start_min": 637.783539426624,
+          "last_end_min": 2225.1253587930605,
+          "makespan_min": 1587.3418193664365,
+          "utilization": 0.8983394781609549,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 1.792999974374791,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 15.670020018381377
+        },
+        {
+          "machine": "Techniker/Techniker_Machine_6",
+          "assigns": 93,
+          "busy_min": 655.9582209509215,
+          "first_start_min": 633.0,
+          "last_end_min": 1781.7610397813135,
+          "makespan_min": 1148.7610397813135,
+          "utilization": 0.5710136383766936,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 5.356552378591217,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 7.05331420377335
+        },
+        {
+          "machine": "URA/URA_Machine_10",
+          "assigns": 70,
+          "busy_min": 1110.0758629687562,
+          "first_start_min": 681.0,
+          "last_end_min": 2219.8224681221573,
+          "makespan_min": 1538.8224681221573,
+          "utilization": 0.7213800720777066,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 6.213718915266681,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 15.858226613839374
+        },
+        {
+          "machine": "URA/URA_Machine_11",
+          "assigns": 189,
+          "busy_min": 720.3663313088016,
+          "first_start_min": 1073.0,
+          "last_end_min": 2024.9500825699015,
+          "makespan_min": 951.9500825699015,
+          "utilization": 0.756727001235283,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 1.2318284641547868,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 3.8114620704169395
+        },
+        {
+          "machine": "Techniker/Techniker_Machine_4",
+          "assigns": 180,
+          "busy_min": 775.4175378240209,
+          "first_start_min": 790.4923511655406,
+          "last_end_min": 2090.713991227444,
+          "makespan_min": 1300.2216400619031,
+          "utilization": 0.5963733519979744,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 2.9318664929490628,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 4.307875210133449
+        },
+        {
+          "machine": "Erreka/Erreka_Machine_2",
+          "assigns": 295,
+          "busy_min": 937.3385369520552,
+          "first_start_min": 796.990265119779,
+          "last_end_min": 1933.4991544166264,
+          "makespan_min": 1136.5088892968474,
+          "utilization": 0.8247524905255972,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 0.6774501780435112,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 3.1774187693290004
+        },
+        {
+          "machine": "Erreka/Erreka_Machine_4",
+          "assigns": 264,
+          "busy_min": 637.9438385132626,
+          "first_start_min": 796.990265119779,
+          "last_end_min": 1991.0794853883265,
+          "makespan_min": 1194.0892202685475,
+          "utilization": 0.5342514007201159,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 2.114621223404125,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 2.4164539337623583
+        },
+        {
+          "machine": "Erreka/Erreka_Machine_1",
+          "assigns": 151,
+          "busy_min": 1064.9884429553695,
+          "first_start_min": 796.990265119779,
+          "last_end_min": 1984.0490666146184,
+          "makespan_min": 1187.0588014948394,
+          "utilization": 0.8971657019974502,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 0.8138023902631327,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 7.052903595730924
+        },
+        {
+          "machine": "Erreka/Erreka_Machine_7",
+          "assigns": 111,
+          "busy_min": 871.0209275540001,
+          "first_start_min": 1143.0,
+          "last_end_min": 2081.2248707161043,
+          "makespan_min": 938.2248707161043,
+          "utilization": 0.9283711770390285,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 0.6109449378373111,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 7.84703538336937
+        },
+        {
+          "machine": "Techniker/Techniker_Machine_5",
+          "assigns": 417,
+          "busy_min": 849.9153411519214,
+          "first_start_min": 1112.0,
+          "last_end_min": 2086.807130695543,
+          "makespan_min": 974.807130695543,
+          "utilization": 0.8718805129641296,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 0.3002206479413981,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 2.0381662857360228
+        },
+        {
+          "machine": "URA/URA_Machine_8",
+          "assigns": 80,
+          "busy_min": 754.7602990158787,
+          "first_start_min": 1102.0,
+          "last_end_min": 2183.7097841524014,
+          "makespan_min": 1081.7097841524014,
+          "utilization": 0.6977475012923993,
+          "utilization_working": 0.0,
+          "overlaps": 0,
+          "idle_mean_min": 4.138601077677503,
+          "idle_median_min": 0.0,
+          "idle_p90_min": 0.0,
+          "avg_op_dur_min": 9.434503737698483
+        }
+      ],
+      "providers": [
+        {
+          "provider": "URA",
+          "assigns": 875,
+          "busy_min": 8236.486284264638,
+          "first_start_min": 553.0,
+          "last_end_min": 2226.4724732416444,
+          "makespan_min": 1673.4724732416444,
+          "utilization": 4.921793704983945,
+          "utilization_working": 0.0,
+          "util_sum_machine_mkspans": 0.6530560824519895,
+          "capacity_sum_machine_mkspans": 12612.218928180884,
+          "capacity_union_windows": 0.0
+        },
+        {
+          "provider": "Techniker",
+          "assigns": 1025,
+          "busy_min": 4235.175898466546,
+          "first_start_min": 578.0,
+          "last_end_min": 2223.027945152443,
+          "makespan_min": 1645.027945152443,
+          "utilization": 2.574531278296355,
+          "utilization_working": 0.0,
+          "util_sum_machine_mkspans": 0.6351076480687443,
+          "capacity_sum_machine_mkspans": 6668.437880326279,
+          "capacity_union_windows": 0.0
+        },
+        {
+          "provider": "Erreka",
+          "assigns": 1066,
+          "busy_min": 4111.71376093439,
+          "first_start_min": 601.891769713312,
+          "last_end_min": 2081.2248707161043,
+          "makespan_min": 1479.3331010027923,
+          "utilization": 2.779437408753439,
+          "utilization_working": 0.0,
+          "util_sum_machine_mkspans": 0.7232609226732116,
+          "capacity_sum_machine_mkspans": 5684.966008860637,
+          "capacity_union_windows": 0.0
+        }
+      ],
+      "gini": {
+        "machines_assigns": 0.3067040494019945,
+        "machines_busy": 0.13910766162208082,
+        "by_provider": {
+          "URA": {
+            "gini_assigns": 0.1831111111111111,
+            "gini_busy": 0.15732731477794626
+          },
+          "Techniker": {
+            "gini_assigns": 0.27746341463414637,
+            "gini_busy": 0.09591714521261621
+          },
+          "Erreka": {
+            "gini_assigns": 0.18048780487804877,
+            "gini_busy": 0.11951489095397948
+          }
+        }
+      }
+    }
+  }
+}

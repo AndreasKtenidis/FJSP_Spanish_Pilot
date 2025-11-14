@@ -12,7 +12,7 @@ from FJSP_Spanish_Pilot.rl.rollout_many import rollout_many
 
 def ppo_train(
     env,                    # FJSPEnv
-    model,                  # ActorCriticFJSP 
+    model,                  # ActorCriticFJSP
     obs_builder,            # ObservationBuilder
     *,
     device="cpu",
@@ -29,24 +29,28 @@ def ppo_train(
     lr=3e-4,
     kl_threshold=None,
     save_assigned_path: str | None = None,
-    # Fixing head knobs
+    # Fixing head knobs (only used as auxiliary losses; no soft registration here)
     fix_slot_coef: float = 0.05,     # BCE weight for (op,slot) head
     fix_mach_coef: float = 0.05,     # BCE weight for (op,machine) head
-    fix_topk_slots: int = 2,         # how many (op,slot) to hard-fix at each window tail
-    fix_topk_machs: int = 3          # how many (op,machine) to soft-fix at each window tail
+    # Tail heuristics: ONLY hard (op,slot) fixing; SOFT is bias-only and not registered here
+    fix_topk_slots: int = 2,
+    on_update=None
 ):
+    """
+    PPO training loop aligned with the 2-level policy:
+      - HARD: only (op,slot) masks via env.register_fix_op2slot(..., for_next_window=True) from window tails (optional).
+      - SOFT: bias-only; NEVER registered here. The bias is handled online in rollout_many via env.get_active_soft_fixes().
+    """
     model.to(device)
     optimizer = Adam(model.parameters(), lr=lr)
 
-    # helper: apply top-k fixes on a single ObsPack tail (last obs before window roll)
     def _apply_fixes_from_tail(tail_obs):
         """
-        For a given tail ObsPack:
-          - build HeteroData -> encode
-          - compute fixing logits
-          - pick top-k per head
-          - call env.register_fix_* for the NEXT window (for_next_window=True)
+        From a tail Obs (just before window roll), optionally register a few HARD (op,slot)
+        pairs for the NEXT window. We do NOT register any SOFT preferences here.
         """
+        if fix_topk_slots <= 0:
+            return
         with torch.no_grad():
             data = obs_builder.build_heterodata(env.g, tail_obs).to(device)
             h, op_emb, slot_emb, mach_emb = model.encode(data)
@@ -57,22 +61,18 @@ def ppo_train(
             if A == 0 or (not valid_mask.any().item()):
                 return
 
-            # (1) (op,slot) hard-fix
-            if fix_topk_slots > 0 and hasattr(model, "fixing_logits_masked"):
+            if hasattr(model, "fixing_logits_masked"):
                 try:
                     fix_logits = model.fixing_logits_masked(op_emb, slot_emb, action_ids, valid_mask)  # [A]
                     if fix_logits.numel() > 0 and torch.isfinite(fix_logits).any().item():
-                        # mask to finite & valid
                         finite = torch.isfinite(fix_logits)
                         m = valid_mask & finite
                         if m.any():
-                            # select top-k indices within mask
-                            # we get global indices via masking with fill(-inf) trick
                             scores = torch.full_like(fix_logits, -torch.inf)
                             scores[m] = fix_logits[m]
                             k = min(fix_topk_slots, scores.numel())
                             topv, topi = torch.topk(scores, k)
-                            # register unique (op,slot)
+
                             seen = set()
                             for a_idx, sc in zip(topi.tolist(), topv.tolist()):
                                 if not torch.isfinite(torch.tensor(sc)):
@@ -86,41 +86,8 @@ def ppo_train(
                                 if key in seen:
                                     continue
                                 seen.add(key)
-                                # hard-fix for next window
+                                # HARD for next window
                                 env.register_fix_op2slot(op_id, slot_id, for_next_window=True)
-                except Exception:
-                    pass  # be robust if head is missing
-
-            # (2) (op,machine) soft-fix
-            if fix_topk_machs > 0 and hasattr(model, "fixing_mach_logits_masked"):
-                try:
-                    mach_logits = model.fixing_mach_logits_masked(op_emb, slot_emb, action_ids, valid_mask, mach_emb=mach_emb )
-                    if mach_logits.numel() > 0 and torch.isfinite(mach_logits).any().item():
-                        finite = torch.isfinite(mach_logits)
-                        m2 = valid_mask & finite
-                        if m2.any():
-                            scores = torch.full_like(mach_logits, -torch.inf)
-                            scores[m2] = mach_logits[m2]
-                            k = min(fix_topk_machs, scores.numel())
-                            topv, topi = torch.topk(scores, k)
-                            # dedup per op (prefer highest score per op)
-                            best_for_op = {}  # op_id -> (score, mach_id)
-                            # precompute slot->machine
-                            slot_mids = [env.g.slots[sid].machine_id for sid in tail_obs.slot_ids]
-                            for a_idx, sc in zip(topi.tolist(), topv.tolist()):
-                                if not torch.isfinite(torch.tensor(sc)):
-                                    continue
-                                oi, sj = action_ids[a_idx].tolist()
-                                if oi < 0 or sj < 0:
-                                    continue
-                                op_id = tail_obs.op_ids[oi]
-                                mach_id = slot_mids[sj]
-                                prev = best_for_op.get(op_id)
-                                if (prev is None) or (sc > prev[0]):
-                                    best_for_op[op_id] = (sc, mach_id)
-                            # register once per op
-                            for op_id, (_sc, mach_id) in best_for_op.items():
-                                env.register_fix_op2mach(op_id, mach_id, for_next_window=True)
                 except Exception:
                     pass  # be robust if head is missing
 
@@ -135,9 +102,7 @@ def ppo_train(
         buf = RolloutBufferFJSP()
         buf.extend(transitions)
 
-        #  Apply fixes for the NEXT window(s) using window_tails
-        # This prepares the environment so that when the horizon rolls,
-        # the next window starts with constrained action space.
+        # Apply only HARD (op,slot) fixes to NEXT window using tails 
         if window_tails:
             for tail_obs in window_tails:
                 _apply_fixes_from_tail(tail_obs)
@@ -201,7 +166,7 @@ def ppo_train(
                             new_logp_list.append(dist_t.log_prob(actions[k]))
                             entropy_list.append(dist_t.entropy().mean())
 
-                            # ----- auxiliary BCE labels from on-policy chosen action -----
+                            # ----- auxiliary BCE labels from on-policy chosen action 
                             a_idx = int(actions[k].item())
                             action_ids_t = obs.action_ids.to(device)
                             valid_mask_t = obs.valid_mask.to(device)
@@ -227,7 +192,7 @@ def ppo_train(
                                     sel_i, sel_j = action_ids_t[a_idx].tolist()
                                     sel_sid = obs.slot_ids[sel_j]
                                     sel_mid = env.g.slots[sel_sid].machine_id
-                                    # build per-action labels: 1 if same op and same machine as selected
+                                    # label 1.0 for same-op & same-machine as the chosen action
                                     y_m = torch.zeros(A_k, dtype=torch.float32, device=device)
                                     slot_mids = [env.g.slots[sid].machine_id for sid in obs.slot_ids]
                                     for a_local in range(A_k):
@@ -236,7 +201,7 @@ def ppo_train(
                                             y_m[a_local] = 1.0
 
                                     fix_mach_logits = model.fixing_mach_logits_masked(
-                                        op_emb, slot_emb, action_ids_t, valid_mask_t, mach_emb=mach_emb  # <—
+                                        op_emb, slot_emb, action_ids_t, valid_mask_t, mach_emb=mach_emb
                                     )
                                     if fix_mach_logits.numel() > 0 and torch.isfinite(fix_mach_logits).any().item():
                                         finite = torch.isfinite(fix_mach_logits)
@@ -299,7 +264,7 @@ def ppo_train(
             if kl_threshold is not None and last_kl > kl_threshold:
                 break
 
-        # save assignments (optional)
+        # save assignments 
         if save_assigned_path is not None:
             payload = graph_assignments_to_json(env.g)
             os.makedirs(os.path.dirname(save_assigned_path), exist_ok=True)
@@ -318,5 +283,11 @@ def ppo_train(
             f"avg_ep_R={rstats['avg_ep_reward']:.2f} | arrivals={arr} | "
             f"assigned={asg} | noops={nps} | fix_slot={aux_slot_mean:.4f} | fix_mach={aux_mach_mean:.4f}"
         )
+
+        if callable(on_update):
+            try:
+                on_update(upd=upd, steps=steps, rstats=rstats, env=env, model=model, optimizer=optimizer)
+            except Exception as e:
+                print(f"[on_update][WARN] {e}")
 
         buf.clear()

@@ -10,15 +10,20 @@ import torch
 import webbrowser
 from datetime import datetime
 
-from FJSP_Spanish_Pilot.data.factory_loader import FactoryLoader
-from FJSP_Spanish_Pilot.data.request_source import RequestSource
-from FJSP_Spanish_Pilot.graph.obs_builder import ObservationBuilder
-from FJSP_Spanish_Pilot.environment.masks import MaskBuilder
-from FJSP_Spanish_Pilot.rl.env_fjsp import FJSPEnv
-from FJSP_Spanish_Pilot.rl.env_fjsp import SimpleRequestGenerator
-from FJSP_Spanish_Pilot.models.actor_critic_fjsp import ActorCriticFJSP
-from FJSP_Spanish_Pilot.rl.train_ppo import ppo_train
-from FJSP_Spanish_Pilot.environment.services import ALL_SERVICES
+from  data.factory_loader import FactoryLoader
+from  data.request_source import RequestSource
+from  graph.obs_builder import ObservationBuilder
+from  environment.masks import MaskBuilder
+from  rl.env_fjsp import FJSPEnv
+from  rl.env_fjsp import SimpleRequestGenerator
+from  models.actor_critic_fjsp import ActorCriticFJSP
+from  rl.train_ppo import ppo_train
+from  environment.services import ALL_SERVICES
+
+from training.orchestrator import PeriodOrchestrator, DEFAULT_OUT_ROOT
+from telemetry.periods import isoformat
+
+
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +32,7 @@ def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--start-gantt", action="store_true", help="Launch Streamlit Gantt dashboard")
     
-    ap.add_argument("--events-path", default=str(PROJECT_ROOT / "logs" / "events.jsonl"),
+    ap.add_argument("--events-path", default=str("/home/aktenidis/JSSPprojects/FJSP_Spanish_Pilot/logs/events.jsonl"),   # PROJECT_ROOT / "logs" / "events.jsonl" 
                     help="Path to events.jsonl")
     ap.add_argument("--gantt-port", type=int, default=8501, help="Streamlit port")
     return ap.parse_args()
@@ -93,11 +98,11 @@ def maybe_launch_gantt(args):
         print(f"[GANTT][ERROR] Popen failed: {e}")
 
 def main(args):
-    # =======================
+    
     # 1) Factory + Transitions 
-    # =======================
+    
     factory_path = "/home/aktenidis/JSSPprojects/FJSP_Spanish_Pilot/synthetic_data/factory_transition.json"
-    loader = FactoryLoader(factory_path, horizon_days=30, default_transition=0)
+    loader = FactoryLoader(factory_path, horizon_days=720, default_transition=0)
     g0, transition_matrix, t0 = loader.load()
 
     start_now = t0.hour*60 + t0.minute
@@ -105,16 +110,27 @@ def main(args):
     obs_builder  = ObservationBuilder(mask_builder)
 
     maybe_launch_gantt(args)
+    
+    # 2) Orchestrator 
+    t0_iso = t0.isoformat()
+    orchestrator = PeriodOrchestrator(
+        events_path=args.events_path,
+        t0_iso=t0_iso,
+        out_root=DEFAULT_OUT_ROOT,          
+        periods=("weekly","monthly","yearly"),
+        checkpoint_tag="fjsp_ppo",
+        auto_plot=True
+    )
 
     # 3) Request generator
     req_gen = SimpleRequestGenerator(
         services_catalog=ALL_SERVICES,
-        lam_per_hour=6.0,
-        parts_range=(1, 500),
-        multiplier_range=(0.0, 1.0),
+        lam_per_hour=4.0,
+        parts_range=(1, 200),
+        multiplier_range=(0.6, 1.2),
         due_days_range=(2, 7),
         due_margin_days=2,
-        customer_tt_range=(0, 240),
+        customer_tt_range=(0, 60),
         rng_seed=42
     )
 
@@ -123,7 +139,7 @@ def main(args):
         obs_builder=obs_builder,
         request_gen=req_gen,
         transition_matrix=transition_matrix,
-        horizon_minutes=8*60,
+        horizon_minutes=6*60,
         start_now=start_now,
         advance_policy="event",
         fixed_dt=1.0,
@@ -158,7 +174,8 @@ def main(args):
         clip_eps=0.2, value_coef=0.5, entropy_coef=0.01,
         lr=3e-4,
         kl_threshold=None,
-        save_assigned_path=str(Path("Requests_training") / "final_assignments.json")
+        save_assigned_path=str(Path("Requests_training") / "final_assignments.json"),
+        on_update=orchestrator.on_update
     )
 
 if __name__ == "__main__":

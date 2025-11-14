@@ -25,6 +25,18 @@ class ActionApplier:
         part = graph.parts[o.part_id]
         curr_provider = m.provider_id
 
+        #  op must be WAITING
+        if o.status != OpStatus.WAITING:
+            return 0.0, (o.earliest_start, o.earliest_start), {
+                "extra_customer": 0.0, "extra_transition": 0.0, "extra_total": 0.0,
+                "reason": "op_not_waiting"
+        }
+
+        if s.machine_id != m.mid:
+            return 0.0, (o.earliest_start, o.earliest_start), {
+                "extra_customer": 0.0, "extra_transition": 0.0, "extra_total": 0.0,
+                "reason": "slot_machine_mismatch"
+            }
         
         est = o.earliest_start if earliest_start is None else max(o.earliest_start, earliest_start)
 
@@ -87,7 +99,14 @@ class ActionApplier:
         # First book, after commit 
         try:
             # book_and_refresh update immidiately slotsat graph
+            if not sm.is_free(start, end):
+                return 0.0, (est, est), {..., "reason:"+ "lost_freedom_before_book"}
+
             refresher.book_and_refresh_machine(m.mid, start, end)
+
+            # post-condition
+            if sm.is_free(start, end):
+                return 0.0, (est, est), {..., "reason:"+ "post_book_still_free_bug"}
         except Exception as e:
             #  manager/Calendar  overlap check ->if fail do nothing with op
             return 0.0, (est, est), {
