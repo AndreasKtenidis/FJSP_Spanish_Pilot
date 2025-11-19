@@ -1,0 +1,59 @@
+# Global mode: "train" (more shaping, less masking) or "prod" (SLA masking on)
+mode: "train"  # "prod"
+
+# Rolling horizon
+horizon_minutes: 180      # length of current scheduling window [wl, wl+horizon)
+horizon_stride: 60        # how far we roll when now passes wl+stride
+no_more_work_lookahead: 240  # minutes to keep episode alive if slot arrives soon
+
+# NOOP penalty (time-proportional when enabled)
+noop:
+    base_penalty_per_min: 0.05   # penalty per simulated minute advanced on NOOP
+    min_step: 1.0                # minimum minutes to charge if advance is tiny
+    enabled_time_proportional: True
+
+# Idle / adjacency
+idle_penalty_per_min: 0.2
+back_to_back_bonus: 0.5
+
+# Invalid action
+invalid_action_penalty: 1.0
+
+# SOFT (op->machine) maintenance
+soft:
+  ttl_min: 120.0               # softfix_ttl_min
+  margin: 0.05                 # softfix_margin (relative improvement to re-align)
+  max_per_machine: 2           # softfix_max_per_machine
+  bias_minutes: 2.0            # soft_bias_minutes (score subtract)
+  setup_thresh: 1e-6           # soft_bias_setup_thresh
+  setup_bonus: 1.0             # soft_bias_setup_bonus
+
+# Dynamic near-fix thresholds (stage1/2). If adaptive=true, we compute from calendars.
+near_fix:
+  adaptive: true
+  stage1_default: 15.0
+  stage2_default: 7.5
+  min_s1: 6.0
+  min_s2: 3.0
+
+# Rollover re-evaluation
+reeval:
+  enable_soft_reeval: true
+
+# Due/SLA handling
+sla:
+  enable_due_mask_in_prod: true    # hard-mask only in production
+  grace_minutes: 5.0               # grace window over due_min
+  class_hard_mask: ["A"]           # which SLA classes get hard mask
+  lateness_weight: 0.003           # weight inside scoring (higher in prod)
+
+# Reward shaping
+reward:
+  weights:
+    extra_customer_per_min: 0.05     # penalize travel-to-customer
+    extra_transition_per_min: 0.05   # penalize inter-provider transitions
+    makespan_tail_weight: 0.001      # small shaping to reduce global tail
+
+# Anticipatory scheduling (allow far-in-window placements)
+anticipation:
+  allow_within_window: True      # keep as true; we already cap window via horizon

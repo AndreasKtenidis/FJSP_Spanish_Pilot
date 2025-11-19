@@ -215,7 +215,7 @@ class FJSPEnv:
 
         # SOFT params (bias-only)
         self.softfix_beta = getattr(self, "softfix_beta", 1.5)                 # strength of bias in rollout
-        self.softfix_ttl_min = getattr(self, "softfix_ttl_min", 120.0)         # general TTL for soft
+        self.softfix_ttl_min = getattr(self, "softfix_ttl_min", 360.0)         # general TTL for soft
         self.softfix_ttl_current_min = getattr(self, "softfix_ttl_current_min", 30.0)  
         self.softfix_margin = getattr(self, "softfix_margin", 0.05)
         self.softfix_max_per_machine = getattr(self, "softfix_max_per_machine", 2)
@@ -236,6 +236,8 @@ class FJSPEnv:
 
         if self.g is None and self.instance_source is None:
             raise ValueError("FJSPEnv: Provide either an initial graph 'g' or an InstanceSource.")
+        
+        self._pending_hard = {}
 
 
     # -------------------------
@@ -460,6 +462,7 @@ class FJSPEnv:
         return float(next_wl), float(next_wu)
     
     def get_active_soft_fixes(self, with_modes: bool = False):
+
         """
         Return active SOFT (bias-only) op->machine hints.
 
@@ -484,46 +487,38 @@ class FJSPEnv:
             (No "advisory"/"sticky" modes in the new model.)
         """
         now = float(self.now)
-        ttl_min = float(getattr(self, "softfix_ttl_min", 120.0))
+        ttl_min = float(getattr(self, "softfix_ttl_min", 360.0))
+        wl, wu = self._current_window()
+        width = float(wu - wl)
+        margin_abs = float(getattr(self, "softfix_margin", 0.05)) * width
 
         out = {}
         soft_map = self.fixed_constraints.get("op2mach_soft", {})
-
-        # Iterate over registered soft preferences
         for oid, rec in soft_map.items():
-            # Must be a valid WAITING operation
-            o = self.g.operations.get(oid, None)
+            o = self.g.operations.get(oid)
             if (o is None) or (o.status != OpStatus.WAITING):
                 continue
-
-            # Extract target machine
-            mach_id = None
-            if isinstance(rec, dict):
-                mach_id = rec.get("mach_id", None)
-                set_at = float(rec.get("set_at", now))
-            else:
-                # Defensive fallback if older formats slipped through
-                mach_id = rec
-                set_at = now
-
+            if not isinstance(rec, dict):
+                continue
+            mach_id = rec.get("mach_id")
             if not mach_id:
                 continue
-
-            # TTL-based expiry (SOFT is a hint; stale hints should not bias)
+            set_at = float(rec.get("set_at", now))
             age = now - set_at
+            # TTL
             if (ttl_min > 0.0) and (age > ttl_min):
                 continue
+            # window proximity (allow a small margin)
+            r_wl = float(rec.get("wl", wl))
+            r_wu = float(rec.get("wu", wu))
+            if (r_wu < wl - margin_abs) or (r_wl > wu + margin_abs):
+                continue
 
-            # Output shape: keep "with_modes" for compatibility, but only "soft" exists now
-            if with_modes:
-                out[oid] = (mach_id, "soft")
-            else:
-                out[oid] = mach_id
+            out[oid] = (mach_id, "soft") if with_modes else mach_id
 
         return out
 
-
-
+    
     def get_active_hard_fixes_set(self) -> set[tuple[str, str]]:
         """
         Return active HARD (op, slot) fixes for the CURRENT window only.
@@ -700,11 +695,14 @@ class FJSPEnv:
         try:
             self._log_jsonl({
                 "type": "fix",
-                "mode": "soft",                 
+                "mode": "soft",
                 "scope": "op2mach",
                 "op": op_id,
                 "machine": mach_id,
-                "target_window": [float(wl), float(wu)]
+                "target_window": [float(wl), float(wu)],
+                "ttl_min": float(getattr(self, "softfix_ttl_min", 360.0)),
+                "episode_id": int(getattr(self, "episode_id", -1)),
+                "decision_min": float(self.now),
             })
         except Exception:
             pass
@@ -725,9 +723,14 @@ class FJSPEnv:
             self.fixed_constraints["op2slot"].add((op_id, slot_id))
 
         self._log_jsonl({
-            "type": "fix", "mode": "hard", "scope": "op2slot",
-            "op": op_id, "slot": slot_id,
-            "target_window": [float(wl), float(wu)]
+            "type": "fix",
+            "mode": "hard",
+            "scope": "op2slot",
+            "op": op_id,
+            "slot": slot_id,
+            "target_window": [float(wl), float(wu)],
+            "episode_id": int(getattr(self, "episode_id", -1)),
+            "decision_min": float(self.now),
         })
 
     
@@ -822,7 +825,7 @@ class FJSPEnv:
 
         #  SOFT: clear obsolete op2mach_soft 
         soft_map = fc.get("op2mach_soft", {})
-        ttl = float(getattr(self, "softfix_ttl_min", 120.0))
+        ttl = float(getattr(self, "softfix_ttl_min", 360.0))
 
         #  guard: if the system has been stuck (no valid actions) for 2+ cycles, drop all soft
         zero_streak = int(getattr(self, "zero_valid_streak", 0))
@@ -883,6 +886,10 @@ class FJSPEnv:
 
         #  Persist changes 
         self.fixed_constraints = fc
+        try:
+            self._gc_pending_hard()
+        except Exception:
+            pass
 
         #  logging 
         try:
@@ -894,6 +901,23 @@ class FJSPEnv:
             })
         except Exception:
             pass
+    
+    def _gc_pending_hard(self):
+        if not hasattr(self, "_pending_hard") or not self._pending_hard:
+            return
+        doomed = []
+        for (op_id, slot_id), rec in list(self._pending_hard.items()):
+            if slot_id not in self.g.slots:
+                doomed.append((op_id, slot_id)); continue
+            o = self.g.operations.get(op_id)
+            if (o is None) or (o.status != OpStatus.WAITING):
+                doomed.append((op_id, slot_id)); continue
+            start = rec.get("start", None)
+            if (start is None) or (start < self.now - 1e-6):
+                doomed.append((op_id, slot_id)); continue
+        for k in doomed:
+            self._pending_hard.pop(k, None)
+
 
 
     def _reevaluate_soft_fixes_at_boundary(self, now: float):
@@ -920,7 +944,7 @@ class FJSPEnv:
             return  
 
         
-        ttl_min = float(getattr(self, "softfix_ttl_min", 120.0))        
+        ttl_min = float(getattr(self, "softfix_ttl_min", 360.0))        
         margin  = float(getattr(self, "softfix_margin", 0.05))          
         max_per_machine = int(getattr(self, "softfix_max_per_machine", 2))
 
@@ -1084,7 +1108,7 @@ class FJSPEnv:
         score = (
             end_time
             + 0.10 * idle_before
-            + 0.05 * changeover
+            + 0.1 * changeover
             + 0.001 * lateness
         )
 
@@ -1420,64 +1444,19 @@ class FJSPEnv:
 
 
     def step(self, action_id: int, prev_obs: ObsPack):
+        
+        assert prev_obs.action_ids.device.type == "cpu", "prev_obs must be on CPU inside env.step"
+        assert prev_obs.valid_mask.device.type == "cpu"
+        
         # --- NOOP
         if action_id == self.NOOP_ID:
-            t_target = self._smart_advance_target()
-            before = self.now
-            self._advance_time(t_target)
+            return self.noop_step(prev_obs)
 
-            self.stats_epoch["noops"] += 1
-            self.v.print(
-                f"[{fmt_ts(self.g.t0, before)} → {fmt_ts(self.g.t0, self.now)}] NOOP advance",
-                f"(next_slot={fmt_ts(self.g.t0, self._next_slot_start()) if self._next_slot_start() else '–'},",
-                f"next_waiting={fmt_ts(self.g.t0, self._next_waiting_earliest()) if self._next_waiting_earliest() else '–'})"
-            )
-
-            # arrivals → refresh
-            added = 0
-            if self.request_gen is not None and hasattr(self.request_gen, "maybe_inject"):
-                added = self.request_gen.maybe_inject(self.g, self.now, event_logger=self._log_jsonl)
-                if added:
-                    self.stats_epoch["arrivals"] += added
-                    self.v.print(f"[{fmt_ts(self.g.t0, self.now)}] +{added} requests arrived")
-            
-            wl, wu = self._current_window()
-            self.refresher.refresh_all(self.now)
-            self._done = self._episode_time_exceeded() or self._no_more_work_soon()
-
-            # after refresh, maybe roll
-            rolled = self._maybe_roll_horizon()
-            wl, wu = self._current_window()
-
-            if rolled:
-                # re-check soft (bias-only) στο boundary
-                self._reevaluate_soft_fixes_at_boundary(now=wl)
-
-            self.v.print(
-                f"[EP{self.episode_id:04d}] NOOP: {fmt_ts(self.g.t0, before)} → {fmt_ts(self.g.t0, self.now)} "
-                f"(Δ={self.now - before:.1f}m) | window=[{wl:.1f},{wu:.1f})"
-            )
-
-            next_obs = self.obs_builder.build(
-                self.g, self.now,
-                window=(wl, wu),
-                fixed_constraints=self.fixed_constraints,
-                transition_matrix=self.transition_matrix
-            )
-            info = {"noop": True, "now": self.now, "window": (wl, wu)}
-
-            self._log_jsonl({
-                "type": "noop",
-                "episode_id": int(self.episode_id),
-                "from_min": float(before),
-                "from_iso": fmt_ts(self.g.t0, before),
-                "to_min": float(self.now),
-                "to_iso": fmt_ts(self.g.t0, self.now),
-                "arrivals": int(added),
-                "window": [float(wl), float(wu)]
-            })
-
-            return next_obs, float(self.noop_penalty), self._done, info
+        try:
+            if hasattr(self, "_promote_pending_hard_if_ready"):
+                self._promote_pending_hard_if_ready(self.now)
+        except Exception:
+            pass
 
         # --- action (op,slot)
         i, j = prev_obs.action_ids[action_id].tolist()
@@ -1499,8 +1478,22 @@ class FJSPEnv:
             })
             self.refresher.refresh_all(self.now)
             self._done = self._episode_time_exceeded() or self._no_more_work_soon()
-            next_obs = self.obs_builder.build(self.g, self.now, transition_matrix=self.transition_matrix)
-            info = {"rejected": True, "reject_reason": "op_not_waiting", "now": self.now}
+            try:
+                wl, wu = self._current_window()
+            except Exception:
+                wl, wu = (self.now, self.now)
+
+            next_obs = self.obs_builder.build(
+                self.g, self.now,
+                window=(wl, wu),
+                fixed_constraints=self.fixed_constraints,
+                transition_matrix=self.transition_matrix
+            )
+            try:
+                self._apply_stricter_mask_minimal(next_obs)  
+            except Exception:
+                pass
+            info = {"rejected": True, "reject_reason": "op_not_waiting", "now": self.now, "window": (wl, wu)}
             return next_obs, float(self.invalid_action_penalty), self._done, info
 
         # slot must exist
@@ -1509,9 +1502,24 @@ class FJSPEnv:
             self._log_jsonl({"type": "reject", "now": float(self.now), "op_id": op_id, "slot": slot_id, "reason": "slot_missing"})
             self.refresher.refresh_all(self.now)
             self._done = self._episode_time_exceeded() or self._no_more_work_soon()
-            next_obs = self.obs_builder.build(self.g, self.now, transition_matrix=self.transition_matrix)
-            info = {"rejected": True, "reject_reason": "slot_missing", "now": self.now}
+            try:
+                wl, wu = self._current_window()
+            except Exception:
+                wl, wu = (self.now, self.now)
+
+            next_obs = self.obs_builder.build(
+                self.g, self.now,
+                window=(wl, wu),
+                fixed_constraints=self.fixed_constraints,
+                transition_matrix=self.transition_matrix
+            )
+            try:
+                self._apply_stricter_mask_minimal(next_obs)  
+            except Exception:
+                pass
+            info = {"rejected": True, "reject_reason": "slot_missing", "now": self.now, "window": (wl, wu)}
             return next_obs, float(self.invalid_action_penalty), self._done, info
+            
         
         # sanity slot->machine
         m_id_pre = self.g.slots[slot_id].machine_id  # safe copy
@@ -1520,8 +1528,22 @@ class FJSPEnv:
             self._log_jsonl({"type": "reject", "now": float(self.now), "op_id": op_id, "slot": slot_id, "reason": "machine_missing"})
             self.refresher.refresh_all(self.now)
             self._done = self._episode_time_exceeded() or self._no_more_work_soon()
-            next_obs = self.obs_builder.build(self.g, self.now, transition_matrix=self.transition_matrix)
-            info = {"rejected": True, "reject_reason": "machine_missing", "now": self.now}
+            try:
+                wl, wu = self._current_window()
+            except Exception:
+                wl, wu = (self.now, self.now)
+
+            next_obs = self.obs_builder.build(
+                self.g, self.now,
+                window=(wl, wu),
+                fixed_constraints=self.fixed_constraints,
+                transition_matrix=self.transition_matrix
+            )
+            try:
+                self._apply_stricter_mask_minimal(next_obs)  
+            except Exception:
+                pass
+            info = {"rejected": True, "reject_reason": "machine_missing", "now": self.now, "window": (wl, wu)}
             return next_obs, float(self.invalid_action_penalty), self._done, info
 
         prov_pre = self.g.machines[m_id_pre].provider_id
@@ -1559,21 +1581,31 @@ class FJSPEnv:
                 "extra_transition": extra_transition
             })
 
-            wl, wu = self._current_window()
             self.refresher.refresh_all(self.now)
             self._done = self._episode_time_exceeded() or self._no_more_work_soon()
-            rolled = self._maybe_roll_horizon()
-            wl, wu = self._current_window()
-
+            
+            rolled = False
+            try:
+                rolled = self._maybe_roll_horizon()
+            except Exception:
+                pass
             if rolled:
-                self._reevaluate_soft_fixes_at_boundary(now=wl)
+                try:
+                    wl_roll, _wu_roll = self._current_window()
+                    self._reevaluate_soft_fixes_at_boundary(now=float(wl_roll))
+                except Exception:
+                    pass
+            try:
+                wl, wu = self._current_window()
+            except Exception:
+                wl, wu = (self.now, self.now + self.horizon_minutes)
 
             next_obs = self.obs_builder.build(
-                self.g, self.now,
-                window=(wl, wu),
-                fixed_constraints=self.fixed_constraints,
-                transition_matrix=self.transition_matrix
-            )
+                 self.g, self.now,
+                 window=(wl, wu),
+                 fixed_constraints=self.fixed_constraints,
+                 transition_matrix=self.transition_matrix
+             )
             info = {"rejected": True, "reject_reason": reason, "now": self.now, "window": (wl, wu)}
             return next_obs, float(self.invalid_action_penalty), self._done, info
 
@@ -1640,10 +1672,24 @@ class FJSPEnv:
             }
         })
 
+        lambda_cust = float(getattr(self, "lambda_extra_customer", 0.02))
+        lambda_trans = float(getattr(self, "lambda_extra_transition", 0.01))
+        lambda_ms    = float(getattr(self, "lambda_makespan_shaping", 0.01)) 
+
+        ms_before = self._current_global_end()
+        ms_after_est = max(ms_before, float(end))  
+        delta_ms = max(0.0, ms_after_est - ms_before)
+
         # HARD escalation
-        if (start - decision_time) <= self.near_fix_minutes + 1e-6:
-            if slot_id in self.g.slots and self.g.slots[slot_id].machine_id == m_id_pre:
-                self.register_fix_op2slot(op_id, slot_id, for_next_window=False)
+        
+        near1, near2 = self._suggest_near_fix_thresholds(m_id_pre, float(env_wl), float(env_wu))
+        
+        if (lag_to_start <= near1 + 1e-6) and (lag_to_start > near2 + 1e-6):
+            self.register_fix_op2mach(op_id, m_id_pre, for_next_window=False)
+            try:
+                self._stage1_mark_soft_pending_hard(op_id, slot_id, start, decision_time)
+            except Exception:
+                pass
         
 
         reward = -float(dur)
@@ -1652,23 +1698,50 @@ class FJSPEnv:
         else:
             reward -= self.idle_penalty_per_min * idle_gap
 
+        reward -= lambda_cust * extra_customer
+        reward -= lambda_trans * extra_transition
+
+       
+        reward -= lambda_ms * delta_ms
+
         self._clear_obsolete_fixes()
         self.refresher.refresh_all(self.now)
+
+        rolled = False
+        try:
+            rolled = self._maybe_roll_horizon()
+        except Exception:
+            pass
+        
+        if rolled:
+            try:
+                wl_roll, _wu_roll = self._current_window()
+                self._reevaluate_soft_fixes_at_boundary(now=float(wl_roll))
+            except Exception:
+                pass
+
+        try:
+                wl, wu = self._current_window()
+        except Exception:
+                wl, wu = (self.now, self.now + self.horizon_minutes)
 
         # terminate?
         self._done = self._episode_time_exceeded() or self._no_more_work_soon()
 
-        try:
-            wl, wu = self._current_window()
-        except Exception:
-            wl, wu = (self.now, self.now)
-
         next_obs = self.obs_builder.build(
-            self.g, self.now,
-            window=(wl, wu),
-            fixed_constraints=self.fixed_constraints,
-            transition_matrix=self.transition_matrix
-        )
+                self.g, self.now,
+                window=(wl, wu),
+                fixed_constraints=self.fixed_constraints,
+                transition_matrix=self.transition_matrix
+            )
+        try:
+                self._apply_stricter_mask_minimal(next_obs)
+        except Exception:
+                pass
+        try:
+            self._promote_pending_hard_if_ready(self.now)
+        except Exception:
+            pass
 
         self._log_availability_snapshot(next_obs, wl, wu)
 
@@ -1687,88 +1760,81 @@ class FJSPEnv:
             "window": [float(wl), float(wu)]
         })
 
+
         return next_obs, reward, self._done, info
 
 
 
-    
-    def noop_step(self, prev_obs: ObsPack, penalty: float = None):
-        pen = self.noop_penalty if penalty is None else float(penalty)
+    def _do_noop_common(self, prev_obs: "ObsPack", penalty_override: float = None):
         before = self.now
 
-        # --- 0) Track zero-valid streak from *previous* observation
+        # 0) Zero-valid streak from previous  obs 
         try:
-            has_valid = (prev_obs.valid_mask.numel() > 0) and bool(prev_obs.valid_mask.any().item())
+            has_valid = (prev_obs is not None and
+                        hasattr(prev_obs, "valid_mask") and
+                        prev_obs.valid_mask.numel() > 0 and
+                        bool(prev_obs.valid_mask.any().item()))
         except Exception:
-            has_valid = True  # be conservative if mask is missing
+            has_valid = True  
 
         if not hasattr(self, "zero_valid_streak"):
             self.zero_valid_streak = 0
+        self.zero_valid_streak = 0 if has_valid else (self.zero_valid_streak + 1)
 
-        if has_valid:
-            self.zero_valid_streak = 0
-        else:
-            self.zero_valid_streak += 1
-
-        # --- 1) Advance simulated time
+        # 1) Advance time 
         t_target = self._smart_advance_target()
         self._advance_time(t_target)
 
-        # --- 2) Inject arrivals (if any)
-        added = 0
-        if self.request_gen is not None and hasattr(self.request_gen, "maybe_inject"):
-            added = self.request_gen.maybe_inject(self.g, self.now, event_logger=self._log_jsonl)
-            if added:
-                self.stats_epoch["arrivals"] += added
-                self.v.print(f"[{fmt_ts(self.g.t0, self.now)}] +{added} requests arrived")
-
-        # --- 3) Housekeeping (clear stale HARD/SOFT based on TTL, status, rollover, etc.)
-        self._clear_obsolete_fixes()
-
-        # --- 4) Optional soft-reset if stuck for >= 2 consecutive cycles
-        #         (only clears SOFT bias; never touches HARD masking)
         try:
-            if self.zero_valid_streak >= 2:
-                fc = getattr(self, "fixed_constraints", {}) or {}
-                if "op2mach_soft" in fc and len(fc["op2mach_soft"]) > 0:
-                    fc["op2mach_soft"].clear()
-                    self.fixed_constraints = fc
-                    try:
-                        self._log_jsonl({
-                            "type": "soft_reset",
-                            "reason": "zero_valid_streak",
-                            "streak": int(self.zero_valid_streak),
-                            "now": float(self.now)
-                        })
-                    except Exception:
-                        pass
+            self._gc_pending_hard()
+            self._promote_pending_hard_if_ready(self.now)
         except Exception:
-            # never fail noop due to reset logic
             pass
 
-        # --- 5) Refresh caches/calendars etc.
+        # 2) Arrivals
+        added = 0
+        if getattr(self, "request_gen", None) is not None and hasattr(self.request_gen, "maybe_inject"):
+            try:
+                added = self.request_gen.maybe_inject(self.g, self.now, event_logger=self._log_jsonl)
+                if added:
+                    self.stats_epoch["arrivals"] += added
+                    self.v.print(f"[{fmt_ts(self.g.t0, self.now)}] +{added} requests arrived")
+            except Exception:
+                pass
+
+        # 3) Housekeeping: clear obsolete fixes
+        try:
+            self._clear_obsolete_fixes()
+        except Exception:
+            pass
+
+        # 5) Refresh & done
         self.refresher.refresh_all(self.now)
         self._done = self._episode_time_exceeded() or self._no_more_work_soon()
 
-        # Snapshot current window before rolling (to detect change)
+       
         try:
             old_wl, old_wu = self._current_window()
             old_window = (float(old_wl), float(old_wu))
         except Exception:
             old_window = None
 
-        # --- 6) Roll horizon if needed
-        rolled = self._maybe_roll_horizon()
+        # 6) Roll horizon
+        rolled = False
+        try:
+            rolled = self._maybe_roll_horizon()
+        except Exception:
+            pass
 
         wl, wu = self._current_window()
 
-        # With the two-level logic we keep _reevaluate_soft_fixes_at_boundary as a cleanup hook.
         if rolled:
-            self._reevaluate_soft_fixes_at_boundary(now=wl)
+            try:
+                self._reevaluate_soft_fixes_at_boundary(now=wl)
+            except Exception:
+                pass
 
-        new_window = (float(wl), float(wu))
-
-        # --- 7) Build next observation (SOFT only biases, HARD masks come from op2slot)
+       
         next_obs = self.obs_builder.build(
             self.g, self.now,
             window=(wl, wu),
@@ -1776,30 +1842,229 @@ class FJSPEnv:
             transition_matrix=self.transition_matrix
         )
 
-        # Optionally log availability snapshot for telemetry
-        self._log_availability_snapshot(next_obs, wl, wu)
+        
+        try:
+            self._apply_stricter_mask_minimal(next_obs)
+        except Exception:
+            pass
 
-        # --- 8) Log NOOP step
+
+        try:
+            self._log_availability_snapshot(next_obs, wl, wu)
+        except Exception:
+            pass
+
+        # 8) Time-proportional NOOP penalty (β)
+        base = float(getattr(self, "noop_penalty_base", 0.0))
+        per_min = float(getattr(self, "noop_penalty_per_min", getattr(self, "noop_penalty", 0.0)))
+        dt = max(0.0, float(self.now - before))
+        noop_reward = - (base + per_min * dt)
+        if penalty_override is not None:
+           
+            noop_reward = float(penalty_override)
+
+        # 9) Log
         self._log_jsonl({
             "type": "noop",
-            "episode_id": self.episode_id,
+            "episode_id": int(self.episode_id),
             "from_min": float(before),
             "from_iso": fmt_ts(self.g.t0, before),
             "to_min": float(self.now),
             "to_iso": fmt_ts(self.g.t0, self.now),
             "arrivals": int(added),
             "window": [float(wl), float(wu)],
-            "zero_valid_streak": int(self.zero_valid_streak)
+            "zero_valid_streak": int(self.zero_valid_streak),
+            "dt_min": float(dt)
         })
-
         self.stats_epoch["noops"] += 1
 
-        # --- 9) Compose info
-        info = {"noop": True, "now": self.now, "arrivals": added}
-        if (old_window is not None) and (new_window != old_window):
-            info["window"] = new_window  # signal to rollout_many for tail capture
+    
+        
 
-        return next_obs, float(pen), self._done, info
+        info = {"noop": True, "now": self.now, "arrivals": added, "window": (float(wl), float(wu))}
+        if old_window is not None and info["window"] != old_window:
+            info["window_changed"] = True
+
+        return next_obs, float(noop_reward), self._done, info
+
+
+    
+    def noop_step(self, prev_obs: ObsPack, penalty: float = None):
+        return self._do_noop_common(prev_obs, penalty_override=penalty)
+    def _current_global_end(self) -> float:
+        """
+                Best-effort proxy of the current 'when do we end if nothing changes'.
+                We take max end from all calendars.
+                """
+        try:
+            ends = []
+            for mid, mgr in getattr(self.refresher, "managers", {}).items():
+                cal = getattr(mgr, "calendar", None)
+                if cal and getattr(cal, "ends", None):
+                    if len(cal.ends) > 0:
+                        ends.append(float(cal.ends[-1]))
+            if ends:
+                return max(ends)
+        except Exception:
+            pass
+
+        # fallback
+        try:
+            if self.g.slots:
+                return max(float(s.end) for s in self.g.slots.values())
+        except Exception:
+            pass
+
+        return float(self.now)
+
+    
+    
+    def _stage1_mark_soft_pending_hard(self, op_id: int, slot_id: int, start: float, now: float):
+        """
+        Note SOFT bias and remember that it is candidate to get HARD.
+        """
+        try:
+            mid = self.g.slots[slot_id].machine_id
+            self.register_fix_op2mach(str(op_id), str(mid), for_next_window=False)
+        except Exception:
+            pass
+        
+        self._pending_hard[(str(op_id), str(slot_id))] = {"start": float(start), "marked_at": float(now)}
+
+    def _promote_pending_hard_if_ready(self, now: float):
+        """
+        Runs on every NOOP/step.
+        For each pending (op, slot), compute near thresholds dynamically
+       from that slot's machine and the *current* window, and promote to HARD
+        if start - now <= near2.
+        """
+               
+        if not hasattr(self, "_pending_hard") or not self._pending_hard:
+            return
+
+        try:
+            env_wl, env_wu = self._current_window()
+        except Exception:
+            env_wl, env_wu = (self.now, self.now + self.horizon_minutes)
+
+        to_promote = []
+        to_drop = []
+
+        for (op_id, slot_id), rec in list(self._pending_hard.items()):
+            
+            if slot_id not in self.g.slots:
+                to_drop.append((op_id, slot_id)); continue
+            o = self.g.operations.get(op_id)
+            if (o is None) or (o.status != OpStatus.WAITING):
+                to_drop.append((op_id, slot_id)); continue
+
+            start = rec.get("start", None)
+            if start is None:
+                to_drop.append((op_id, slot_id)); continue
+
+            # thresholds per machine / window
+            mid = self.g.slots[slot_id].machine_id
+            near1, near2 = self._suggest_near_fix_thresholds(str(mid), float(env_wl), float(env_wu))
+
+            lag = float(start) - float(now)
+            if lag <= near2 + 1e-6:
+                
+                try:
+                    self.register_fix_op2slot(str(op_id), str(slot_id), for_next_window=False)
+                    to_promote.append((op_id, slot_id))
+                except Exception:
+                   
+                    pass
+
+      
+        for k in to_promote + to_drop:
+            self._pending_hard.pop(k, None)
+
+    def _apply_stricter_mask_minimal(self, obs: "ObsPack"):
+        """
+        Minimal cleanup of obs.valid_mask to throw actions
+        that point to non-existent/incompatible entities *NOW*.
+        Doesn't replicate MaskBuilder — respects what's already built.
+        """
+        if obs is None:
+            return
+        for attr in ("op_ids", "slot_ids", "action_ids", "valid_mask"):
+            if not hasattr(obs, attr):
+                return
+
+        import torch
+        op_ids = obs.op_ids
+        slot_ids = obs.slot_ids
+        action_ids = obs.action_ids
+        valid_mask = obs.valid_mask
+        if action_ids.numel() == 0 or valid_mask.numel() == 0:
+            return
+
+        new_mask = valid_mask.clone()
+        for a in range(action_ids.shape[0]):
+            if not bool(valid_mask[a].item()):
+                continue  
+            i, j = action_ids[a].tolist()
+            # index bounds
+            if not (0 <= i < len(op_ids)) or not (0 <= j < len(slot_ids)):
+                new_mask[a] = False
+                continue
+
+            oid = op_ids[i]
+            sid = slot_ids[j]
+
+            # op must still be WAITING
+            o = self.g.operations.get(oid, None)
+            if (o is None) or (o.status != OpStatus.WAITING):
+                new_mask[a] = False
+                continue
+
+            # slot & machine must exist
+            s = self.g.slots.get(sid, None)
+            if s is None:
+                new_mask[a] = False
+                continue
+            if s.machine_id not in self.g.machines:
+                new_mask[a] = False
+                continue
+
+        if bool(new_mask.any().item()):
+            obs.valid_mask = new_mask
+
+    def _suggest_near_fix_thresholds(self, mid: str, wl: float, wu: float) -> tuple[float, float]:
+        """
+        Returns (near1, near2) in minutes, dynamically per machine & window.
+        near1 > near2, and near1 ~ 0.5*median_gap, near2 ~ 0.3*median_gap.
+        Clamps: [5, 120] for near1, [2, near1] for near2.
+        """
+        try:
+            # save starts of slots from machine at [wl, wu)
+            sids = self.g.machine_slots.get(mid, [])
+            starts = [self.g.slots[s].start for s in sids
+                    if (s in self.g.slots and wl <= self.g.slots[s].start < wu)]
+            starts = sorted(set(float(t) for t in starts))
+            if len(starts) < 2:
+                
+                return (min(60.0, max(15.0, 0.5 * self.horizon_stride)),
+                        min(30.0, max(5.0, 0.3 * self.horizon_stride)))
+
+            gaps = [b - a for a, b in zip(starts, starts[1:]) if (b - a) > 1e-6]
+            if not gaps:
+                return (min(60.0, max(15.0, 0.5 * self.horizon_stride)),
+                        min(30.0, max(5.0, 0.3 * self.horizon_stride)))
+
+            gaps.sort()
+            # median gap
+            med = gaps[len(gaps)//2]
+            near1 = max(5.0, min(120.0, 0.7 * med))
+            near2 = max(2.0, min(near1, 0.4 * med))
+            return (float(near1), float(near2))
+        except Exception:
+            
+            return (float(getattr(self, "near_fix_minutes", 45.0)),
+                    max(5.0, min(30.0, 0.6 * float(getattr(self, "near_fix_minutes", 45.0)))))
+
+
 
 
 

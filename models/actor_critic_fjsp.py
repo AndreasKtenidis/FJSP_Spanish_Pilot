@@ -91,6 +91,10 @@ class ActorCriticFJSP(nn.Module):
         
         device = op_emb.device
         dtype = op_emb.dtype
+        if isinstance(action_ids, torch.Tensor):
+            action_ids = action_ids.to(device)
+        if isinstance(valid_mask, torch.Tensor):
+            valid_mask = valid_mask.to(device)
         if op_emb.numel() == 0 or slot_emb.numel() == 0 or action_ids.numel() == 0:
             return torch.empty(0, device=device, dtype=dtype)
 
@@ -133,7 +137,12 @@ class ActorCriticFJSP(nn.Module):
         return torch.sigmoid(logits)
 
     def fixing_logits_for_actions(self, op_emb, slot_emb, action_ids, chunk: int = 65536):
+
         device = op_emb.device; dtype = op_emb.dtype
+
+        if isinstance(action_ids, torch.Tensor):
+            action_ids = action_ids.to(device)
+
         if op_emb.numel() == 0 or slot_emb.numel() == 0 or action_ids.numel() == 0:
             return torch.empty(0, device=device, dtype=dtype)
         A = action_ids.size(0); out = []
@@ -145,12 +154,27 @@ class ActorCriticFJSP(nn.Module):
         return torch.cat(out, dim=0)
 
     def fixing_logits_masked(self, op_emb, slot_emb, action_ids, valid_mask, chunk: int = 65536):
+ 
+        device = op_emb.device
+
+        if isinstance(action_ids, torch.Tensor):
+            action_ids = action_ids.to(device)
+        if isinstance(valid_mask, torch.Tensor):
+            valid_mask = valid_mask.to(device)
+
         logits = self.fixing_logits_for_actions(op_emb, slot_emb, action_ids, chunk=chunk)
         mask = valid_mask.clone() if valid_mask is not None else torch.ones_like(logits, dtype=torch.bool)
         return logits, mask
 
     # Fixing (op, machine) 
     def fixing_mach_probs_for_actions(self, op_emb, mach_emb, action_ids, slot2mach_idx, chunk: int = 65536):
+
+        device = op_emb.device; dtype = op_emb.dtype
+        if isinstance(action_ids, torch.Tensor):
+            action_ids = action_ids.to(device)
+        if isinstance(slot2mach_idx, torch.Tensor):
+            slot2mach_idx = slot2mach_idx.to(device)
+
         logits = self.fixing_mach_logits_for_actions(op_emb, mach_emb, action_ids, slot2mach_idx, chunk=chunk)
         return torch.sigmoid(logits)
 
@@ -161,6 +185,13 @@ class ActorCriticFJSP(nn.Module):
         - pair op_emb[oi] with mach_emb[m]
         """
         device = op_emb.device; dtype = op_emb.dtype
+
+        if isinstance(action_ids, torch.Tensor):
+            action_ids = action_ids.to(device)
+        if isinstance(slot2mach_idx, torch.Tensor):
+            slot2mach_idx = slot2mach_idx.to(device)
+        if isinstance(valid_mask, torch.Tensor):
+            valid_mask = valid_mask.to(device)
         if op_emb.numel() == 0 or mach_emb.numel() == 0 or action_ids.numel() == 0:
             return torch.empty(0, device=device, dtype=dtype)
         A = action_ids.size(0); out = []

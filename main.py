@@ -1,4 +1,15 @@
 # FJSP_Spanish_Pilot/scripts/main.py
+import os
+os.environ["PYTHONMALLOC"] = "debug"
+os.environ["CUDA_LAUNCH_BLOCKING"] = "1"   
+os.environ["TORCH_USE_CUDA_DSA"] = "1"  
+
+import faulthandler
+faulthandler.enable()
+
+import torch
+torch.set_num_threads(1)
+
 if __name__ == "__main__" and __package__ is None:
     import sys
     from pathlib import Path
@@ -6,9 +17,11 @@ if __name__ == "__main__" and __package__ is None:
 
 from pathlib import Path
 import argparse, subprocess, sys
-import torch
 import webbrowser
+
+
 from datetime import datetime
+
 
 from  data.factory_loader import FactoryLoader
 from  data.request_source import RequestSource
@@ -22,6 +35,8 @@ from  environment.services import ALL_SERVICES
 
 from training.orchestrator import PeriodOrchestrator, DEFAULT_OUT_ROOT
 from telemetry.periods import isoformat
+
+from utils.stress_test_builder import stress_test_builder
 
 
 
@@ -125,9 +140,9 @@ def main(args):
     # 3) Request generator
     req_gen = SimpleRequestGenerator(
         services_catalog=ALL_SERVICES,
-        lam_per_hour=4.0,
-        parts_range=(1, 200),
-        multiplier_range=(0.6, 1.2),
+        lam_per_hour=5.0,
+        parts_range=(1, 150),
+        multiplier_range=(0.7, 1.3),
         due_days_range=(2, 7),
         due_margin_days=2,
         customer_tt_range=(0, 60),
@@ -159,6 +174,10 @@ def main(args):
     hetero = obs_builder.build_heterodata(env.g, probe_obs)
     in_dims = {nt: hetero[nt].x.size(1) for nt in hetero.node_types}
     model = ActorCriticFJSP(in_dims, hidden_dim=128, gnn_out=64, heads=4, dropout=0.1, pair_d=128)
+
+    
+    # stress_test_builder(env, obs_builder, iters=200, do_hetero=True)
+
 
     # 5) Train PPO
     device = "cuda" if torch.cuda.is_available() else "cpu"
