@@ -132,7 +132,7 @@ def main(args):
         events_path=args.events_path,
         t0_iso=t0_iso,
         out_root=DEFAULT_OUT_ROOT,          
-        periods=("weekly","monthly","yearly"),
+        periods=["weekly", "monthly", "yearly"],
         checkpoint_tag="fjsp_ppo",
         auto_plot=True
     )
@@ -165,6 +165,8 @@ def main(args):
 
     # 4) Model 
     wl, wu = env._current_window()
+    if env.g is None:
+        raise ValueError("env.g is None. Cannot build observation.")
     probe_obs = obs_builder.build(
         env.g, env.now,
         window=(wl, wu),

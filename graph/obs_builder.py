@@ -1,7 +1,9 @@
 # FJSP_Spanish_Pilot/graph/obs_builder.py
 from dataclasses import dataclass
 from typing import Dict, List
+import math
 import torch
+CPU = torch.device("cpu")
 from torch_geometric.data import HeteroData
 from dataclasses import replace
 
@@ -53,33 +55,72 @@ class ObservationBuilder:
         priority = float(getattr(part, "priority", 1.0))
         due_min = getattr(part, "due_min", None)
         slack = (due_min - now) if (due_min is not None) else 0.0
-        return torch.tensor(
-            [o.earliest_start, float(o.step_idx), float(remaining), priority, float(slack)],
-            dtype=torch.float32,device=CPU
-        ).contiguous()
+        return [
+            self._safe_float(o.earliest_start, 0.0),
+            self._safe_float(o.step_idx, 0.0),
+            self._safe_float(remaining, 0.0),
+            priority,
+            self._safe_float(slack, 0.0),
+        ]
 
     def _slot_feature(self, g: DynamicGraph, sid: str, now: Time) -> torch.Tensor:
         s = g.slots[sid]
         dist = max(0.0, s.start - now)
-        return torch.tensor([s.start, s.end, s.length, dist], dtype=torch.float32, device=CPU).contiguous()
+        return [
+            self._safe_float(s.start, 0.0),
+            self._safe_float(s.end, 0.0),
+            self._safe_float(s.length, 0.0),
+            self._safe_float(dist, 0.0),
+        ]
 
     def _machine_feature(self, g: DynamicGraph, mid: str) -> torch.Tensor:
         m = g.machines[mid]
         cap_count = float(len(m.capabilities))
         util = 0.0  # TODO: real utilization from calendar
-        return torch.tensor([cap_count, util], dtype=torch.float32, device=CPU).contiguous()
+        return [self._safe_float(cap_count, 0.0), self._safe_float(util, 0.0)]
 
     def _provider_feature(self, g: DynamicGraph, pid: str) -> torch.Tensor:
         count = sum(1 for m in g.machines.values() if m.provider_id == pid)
-        return torch.tensor([float(count)], dtype=torch.float32, device=CPU).contiguous()
+        return [self._safe_float(count, 0.0)]
 
     def _part_feature(self, g: DynamicGraph, pid: str, now: Time) -> torch.Tensor:
         p = g.parts[pid]
         nops = len(g.part_ops[pid])
         slack = (p.due_min - now) if (getattr(p, "due_min", None) is not None) else 0.0
-        return torch.tensor([float(nops), float(p.priority), float(slack)], dtype=torch.float32, device=CPU).contiguous()
+        return [self._safe_float(nops, 0.0), self._safe_float(p.priority, 1.0), self._safe_float(slack, 0.0)]
     
-    
+    #---------------------------------
+    # Sanity helpers
+    #-----------------------
+
+    def _safe_float(self, x, default=0.0):
+        try:
+            v = float(x)
+            if not math.isfinite(v):
+                return default
+            return v
+        except Exception:
+            return default
+
+    def _check_nonneg_int(self, t: torch.Tensor, name: str):
+        t = torch.as_tensor(t, dtype=torch.long)  # auto-cast από list
+        assert t.dtype == torch.long, f"{name} must be long"
+        if t.numel():
+            assert (t >= 0).all().item(), f"{name} has negative values"
+            assert torch.isfinite(t.float()).all().item(), f"{name} has inf/nan"
+
+    def _check_feats(self, t: torch.Tensor, name: str):
+        assert t.dtype in (torch.float32, torch.float16, torch.float64), f"{name} must be float tensor"
+        if t.numel():
+            assert torch.isfinite(t).all().item(), f"{name} has inf/nan"
+        if not t.is_contiguous():
+            t = t.contiguous()
+        return t
+
+    def _sanitize_slot_bounds(self, sl_starts: torch.Tensor, sl_ends: torch.Tensor):
+        # start <= end
+        ends = torch.maximum(sl_ends, sl_starts)
+        return sl_starts, ends
 
 
     # -----------------------
@@ -173,17 +214,55 @@ class ObservationBuilder:
                 valid.append(v)
 
         # --- tensors
-        action_ids_t = (torch.tensor(action_ids, dtype=torch.long, device=CPU)
-                if action_ids else torch.empty((0, 2), dtype=torch.long, device=CPU)).contiguous()
-        valid_mask_t = (torch.tensor(valid, dtype=torch.bool, device=CPU)
-                        if valid else torch.empty((0,), dtype=torch.bool, device=CPU)).contiguous()
+        if len(action_ids) == 0:
+            action_ids_t = torch.empty((0, 2), dtype=torch.long, device=CPU)
+            valid_mask_t = torch.empty((0,), dtype=torch.bool, device=CPU)
+        else:
+            
+            action_ids_t = torch.as_tensor(action_ids, dtype=torch.long, device=CPU)
+            if action_ids_t.ndim != 2 or action_ids_t.size(-1) != 2:
+                action_ids_t = action_ids_t.view(-1, 2)
+
+            valid_mask_t = torch.as_tensor(valid, dtype=torch.bool, device=CPU).view(-1)
+
+            
+            A = int(action_ids_t.size(0))
+            if valid_mask_t.numel() != A:
+                if valid_mask_t.numel() > A:
+                    valid_mask_t = valid_mask_t[:A]
+                else:
+                    pad = torch.ones(A - valid_mask_t.numel(), dtype=torch.bool, device=CPU)
+                    valid_mask_t = torch.cat([valid_mask_t, pad], dim=0)
+
+        action_ids_t = action_ids_t.contiguous()
+        valid_mask_t = valid_mask_t.contiguous()
+
+        
+        self._check_nonneg_int(action_ids_t, "action_ids")
 
         # --- features
-        op_feats = (torch.stack([self._op_feature(g, oid, now) for oid in waiting_op_ids], dim=0)
-            if waiting_op_ids else torch.empty((0, 5), dtype=torch.float32, device=CPU)).contiguous()
-        slot_feats = (torch.stack([self._slot_feature(g, sid, now) for sid in slot_ids], dim=0)
-                    if slot_ids else torch.empty((0, 4), dtype=torch.float32, device=CPU)).contiguous()
-        # --- index maps
+
+        if waiting_op_ids:
+            op_rows = [self._op_feature(g, oid, now) for oid in waiting_op_ids]
+            op_feats = torch.as_tensor(op_rows, dtype=torch.float32, device=CPU).contiguous()
+        else:
+            op_feats = torch.empty((0, 5), dtype=torch.float32, device=CPU).contiguous()
+
+        if slot_ids:
+            slot_rows = [self._slot_feature(g, sid, now) for sid in slot_ids]
+            slot_feats = torch.as_tensor(slot_rows, dtype=torch.float32, device=CPU).contiguous()
+        else:
+            slot_feats = torch.empty((0, 4), dtype=torch.float32, device=CPU).contiguous()
+
+        op_feats   = self._check_feats(op_feats, "op_feats")
+        slot_feats = self._check_feats(slot_feats, "slot_feats")
+
+        # sanitize bounds 
+        if slot_feats.numel() > 0:
+            l, u = self._sanitize_slot_bounds(slot_feats[:, 0], slot_feats[:, 1])
+            slot_feats[:, 0], slot_feats[:, 1] = l, u
+
+       
         idx_maps = {
             "op": {oid: i for i, oid in enumerate(all_op_ids)},
             "op_waiting": {oid: i for i, oid in enumerate(waiting_op_ids)},
@@ -192,6 +271,9 @@ class ObservationBuilder:
             "provider": {pid: i for i, pid in enumerate(provider_ids)},
             "part": {pid: i for i, pid in enumerate(part_ids)},
         }
+
+        
+        self._check_nonneg_int(action_ids_t, "action_ids")
 
         return ObsPack(
             now=now,
@@ -216,25 +298,43 @@ class ObservationBuilder:
     # Build full HeteroData 
     # -----------------------
     def build_heterodata(self, g: DynamicGraph, obs: ObsPack):
-        
         data = HeteroData()
 
         # ----- node features -----
-        op_all_feats = (torch.stack([self._op_feature(g, oid, obs.now) for oid in obs.all_op_ids], dim=0)
-                    if obs.all_op_ids else torch.empty((0, 5), dtype=torch.float32, device=CPU)).contiguous()
+        # op:features 
+        if obs.all_op_ids:
+            op_all_rows = [self._op_feature(g, oid, obs.now) for oid in obs.all_op_ids]  # λίστες με 5 floats
+            op_all_feats = torch.as_tensor(op_all_rows, dtype=torch.float32, device=CPU).contiguous()
+        else:
+            op_all_feats = torch.empty((0, 5), dtype=torch.float32, device=CPU).contiguous()
         data['op'].x = op_all_feats
-        data['slot'].x = obs.slot_feats.contiguous()
 
-        mach_feats = (torch.stack([self._machine_feature(g, mid) for mid in obs.machine_ids], dim=0)
-                    if obs.machine_ids else torch.empty((0, 2), dtype=torch.float32, device=CPU)).contiguous()
-        prov_feats = (torch.stack([self._provider_feature(g, pid) for pid in obs.provider_ids], dim=0)
-                    if obs.provider_ids else torch.empty((0, 1), dtype=torch.float32, device=CPU)).contiguous()
-        part_feats = (torch.stack([self._part_feature(g, pid, obs.now) for pid in obs.part_ids], dim=0)
-                    if obs.part_ids else torch.empty((0, 3), dtype=torch.float32, device=CPU)).contiguous()
+        # slots: reuse  obs 
+        data['slot'].x = obs.slot_feats.to(dtype=torch.float32, device=CPU).contiguous()
 
-        data['machine'].x  = mach_feats
+        # machines
+        if obs.machine_ids:
+            mach_rows = [self._machine_feature(g, mid) for mid in obs.machine_ids]  # λίστες floats
+            mach_feats = torch.as_tensor(mach_rows, dtype=torch.float32, device=CPU).contiguous()
+        else:
+            mach_feats = torch.empty((0, 2), dtype=torch.float32, device=CPU).contiguous()
+        data['machine'].x = mach_feats
+
+        # providers
+        if obs.provider_ids:
+            prov_rows = [self._provider_feature(g, pid) for pid in obs.provider_ids]
+            prov_feats = torch.as_tensor(prov_rows, dtype=torch.float32, device=CPU).contiguous()
+        else:
+            prov_feats = torch.empty((0, 1), dtype=torch.float32, device=CPU).contiguous()
         data['provider'].x = prov_feats
-        data['part'].x     = part_feats
+
+        # parts
+        if obs.part_ids:
+            part_rows = [self._part_feature(g, pid, obs.now) for pid in obs.part_ids]
+            part_feats = torch.as_tensor(part_rows, dtype=torch.float32, device=CPU).contiguous()
+        else:
+            part_feats = torch.empty((0, 3), dtype=torch.float32, device=CPU).contiguous()
+        data['part'].x = part_feats
 
         idx = obs.idx_maps
 
@@ -247,11 +347,11 @@ class ObservationBuilder:
                 if prev_oid in idx['op'] and oid in idx['op']:
                     prec_src.append(idx['op'][prev_oid]); prec_dst.append(idx['op'][oid])
         if prec_src:
-            data['op','prec','op'].edge_index = torch.tensor([prec_src, prec_dst], dtype=torch.long, device=CPU).contiguous()
+            data['op', 'prec', 'op'].edge_index = torch.tensor([prec_src, prec_dst], dtype=torch.long, device=CPU).contiguous()
         else:
-            data['op','prec','op'].edge_index = torch.empty((2,0), dtype=torch.long, device=CPU)
-       
-        # 2) candidate: op <-> slot (only valid )
+            data['op', 'prec', 'op'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
+
+        # 2) candidate: op <-> slot (only valid)
         cand_src, cand_dst = [], []
         if obs.action_ids.numel() > 0:
             aij = obs.action_ids.tolist()  # list of [i_wait, j]
@@ -263,9 +363,9 @@ class ObservationBuilder:
                     if oid in idx['op']:
                         cand_src.append(idx['op'][oid]); cand_dst.append(j)
         if cand_src:
-            data['op','cand','slot'].edge_index = torch.tensor([cand_src, cand_dst], dtype=torch.long, device=CPU).contiguous()
+            data['op', 'cand', 'slot'].edge_index = torch.tensor([cand_src, cand_dst], dtype=torch.long, device=CPU).contiguous()
         else:
-            data['op','cand','slot'].edge_index = torch.empty((2,0), dtype=torch.long, device=CPU)
+            data['op', 'cand', 'slot'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
 
         # 3) slot next (per machine)
         ss_src, ss_dst = [], []
@@ -276,10 +376,10 @@ class ObservationBuilder:
                 if ia is not None and ib is not None:
                     ss_src.append(ia); ss_dst.append(ib)
         if ss_src:
-            data['slot','next','slot'].edge_index = torch.tensor([ss_src, ss_dst], dtype=torch.long, device=CPU).contiguous()
+            data['slot', 'next', 'slot'].edge_index = torch.tensor([ss_src, ss_dst], dtype=torch.long, device=CPU).contiguous()
         else:
-            data['slot','next','slot'].edge_index = torch.empty((2,0), dtype=torch.long, device=CPU)
-        
+            data['slot', 'next', 'slot'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
+
         # 4) slot -> machine (of)
         so_src, so_dst = [], []
         for sid in obs.slot_ids:
@@ -289,9 +389,9 @@ class ObservationBuilder:
             if islot is not None and imach is not None:
                 so_src.append(islot); so_dst.append(imach)
         if so_src:
-            data['slot','of','machine'].edge_index = torch.tensor([so_src, so_dst], dtype=torch.long, device=CPU).contiguous()
+            data['slot', 'of', 'machine'].edge_index = torch.tensor([so_src, so_dst], dtype=torch.long, device=CPU).contiguous()
         else:
-            data['slot','of','machine'].edge_index = torch.empty((2,0), dtype=torch.long, device=CPU)
+            data['slot', 'of', 'machine'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
 
         # 5) machine -> provider (owned_by)
         mp_src, mp_dst = [], []
@@ -301,51 +401,50 @@ class ObservationBuilder:
             if im is not None and ip is not None:
                 mp_src.append(im); mp_dst.append(ip)
         if mp_src:
-            data['machine','owned_by','provider'].edge_index = torch.tensor([mp_src, mp_dst], dtype=torch.long, device=CPU).contiguous()
+            data['machine', 'owned_by', 'provider'].edge_index = torch.tensor([mp_src, mp_dst], dtype=torch.long, device=CPU).contiguous()
         else:
-            data['machine','owned_by','provider'].edge_index = torch.empty((2,0), dtype=torch.long, device=CPU)
+            data['machine', 'owned_by', 'provider'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
 
         # 6) part -> op (has)
         po_src, po_dst = [], []
         for pid, oids in g.part_ops.items():
             ip = idx['part'].get(pid, None)
-            if ip is None: continue
+            if ip is None:
+                continue
             for oid in oids:
                 io = idx['op'].get(oid, None)
                 if io is not None:
                     po_src.append(ip); po_dst.append(io)
         if po_src:
-            data['part','has','op'].edge_index = torch.tensor([po_src, po_dst], dtype=torch.long, device=CPU).contiguous()
+            data['part', 'has', 'op'].edge_index = torch.tensor([po_src, po_dst], dtype=torch.long, device=CPU).contiguous()
         else:
-            data['part','has','op'].edge_index = torch.empty((2,0), dtype=torch.long, device=CPU)
-        
-        # 7)reverse: op -> part
+            data['part', 'has', 'op'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
+
+        # 7) reverse: op -> part
         if po_src:
             op2part_src = list(po_dst)
             op2part_dst = list(po_src)
-            data['op','of_part','part'].edge_index = torch.tensor([op2part_src, op2part_dst], dtype=torch.long, device=CPU).contiguous()
+            data['op', 'of_part', 'part'].edge_index = torch.tensor([op2part_src, op2part_dst], dtype=torch.long, device=CPU).contiguous()
         else:
-            data['op','of_part','part'].edge_index = torch.empty((2,0), dtype=torch.long, device=CPU)
+            data['op', 'of_part', 'part'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
 
-        # 8)reverse: machine -> slot (has_slot) from slot->machine (of)
+        # 8) reverse: machine -> slot (has_slot) from slot->machine (of)
         if so_src:
-            data['machine','has_slot','slot'].edge_index = torch.tensor([so_dst, so_src], dtype=torch.long, device=CPU).contiguous()
+            data['machine', 'has_slot', 'slot'].edge_index = torch.tensor([so_dst, so_src], dtype=torch.long, device=CPU).contiguous()
         else:
-            data['machine','has_slot','slot'].edge_index = torch.empty((2,0), dtype=torch.long, device=CPU)
+            data['machine', 'has_slot', 'slot'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
 
-
-        # 9)reverse: provider -> machine (owns) from machine->provider (owned_by)
+        # 9) reverse: provider -> machine (owns) from machine->provider (owned_by)
         if mp_src:
-            data['provider','owns','machine'].edge_index = torch.tensor([mp_dst, mp_src], dtype=torch.long, device=CPU).contiguous()
+            data['provider', 'owns', 'machine'].edge_index = torch.tensor([mp_dst, mp_src], dtype=torch.long, device=CPU).contiguous()
         else:
-            data['provider','owns','machine'].edge_index = torch.empty((2,0), dtype=torch.long, device=CPU)
+            data['provider', 'owns', 'machine'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
 
         # batches = zeros (cpu)
         for nt in data.node_types:
             N = int(data[nt].x.size(0))
             data[nt].batch = torch.zeros((N,), dtype=torch.long, device=CPU)
 
-        
         data.meta = {
             "now": float(obs.now),
             "idx_maps": idx,

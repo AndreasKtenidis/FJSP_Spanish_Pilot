@@ -8,7 +8,7 @@ from typing import Dict, List, Tuple
 from FJSP_Spanish_Pilot.environment.nodes import Provider, Machine, Part, Time
 from FJSP_Spanish_Pilot.environment.dynamicGraph import DynamicGraph
 
-# --- service name normalization/canonicalization ---
+# service name normalization/canonicalization ---
 CANON = {
     
     "cnc milling": "milling",

@@ -144,6 +144,7 @@ def analyze(path, topN=15, idle_threshold=180.0, want_kpis=True):
     # Existing aggregates
     assigns_by_machine = defaultdict(list)     # "prov/mach" -> rows
     assigns_by_provider = defaultdict(list)    # prov -> rows
+    assigns_by_episode = defaultdict(list)
     all_assigns_times = []                     # (start_min, end_min)
     overlaps = []
     window_rolls = []
@@ -168,7 +169,7 @@ def analyze(path, topN=15, idle_threshold=180.0, want_kpis=True):
     batches = defaultdict(list)  # key=(ep_id, decision_min_rounded) -> list of assign rows
 
     
-    softfix_index = defaultdict(list)  # op_id -> list of {mode, mach, wl, wu}
+    
     softfix_stats = Counter({
         "soft_total": 0, "soft_hit": 0, "soft_miss": 0,
         "hard_total": 0, "hard_hit": 0, "hard_miss": 0
@@ -176,11 +177,15 @@ def analyze(path, topN=15, idle_threshold=180.0, want_kpis=True):
 
     #  windows per episode for each key
     machine_windows = defaultdict(lambda: defaultdict(list))   
-    provider_windows = defaultdict(lambda: defaultdict(list))  
+    provider_windows = defaultdict(lambda: defaultdict(list)) 
+
+    op2mach_fixes = defaultdict(list)  # op_id -> [{mode,mach,wl,wu}]
+    op2slot_fixes = defaultdict(list) 
     # --- pass 1: parse 
+    raw_fix_counts = Counter()
     for ev in load_jsonl(path):
         et = ev.get("type", "")
-
+        
         if et == "episode_start":
             ep = ev.get("episode_id")
             if ep is not None:
@@ -238,22 +243,37 @@ def analyze(path, topN=15, idle_threshold=180.0, want_kpis=True):
             if bool(ev.get("selected_biased", False)):
                 selected_biased_true += 1
 
+        
         elif et == "fix":
-            if ev.get("scope") == "op2mach":
-                op_id = ev.get("op")
-                mode = str(ev.get("mode", "soft")).lower()
-                mach = ev.get("machine")
-                tw = ev.get("target_window") or []
-                if op_id and mach and isinstance(tw, list) and len(tw) == 2:
-                    wl, wu = float(tw[0]), float(tw[1])
-                    # store
-                    softfix_index[op_id].append({"mode": mode, "mach": mach, "wl": wl, "wu": wu})
-                    # count totals 
-                    if mode in ("soft", "advisory"):
+            scope = ev.get("scope")
+            mode  = str(ev.get("mode","")).lower()
+            raw_fix_counts[(scope or "?"), mode] += 1  
+
+            tw    = ev.get("target_window") or []
+            if isinstance(tw, list) and len(tw) == 2:
+                wl, wu = float(tw[0]), float(tw[1])
+            else:
+                wl = wu = None  
+
+            if scope == "op2mach":
+                op_id = ev.get("op"); mach = ev.get("machine")
+                if op_id and mach:
+                    op2mach_fixes[op_id].append({"mode": mode, "mach": mach, "wl": wl, "wu": wu})
+                    if mode == "soft":
                         softfix_stats["soft_total"] += 1
-                    elif mode in ("hard", "sticky"):
+                    elif mode == "hard":
                         softfix_stats["hard_total"] += 1
 
+            elif scope == "op2slot":
+                op_id = ev.get("op"); slot = ev.get("slot")
+                if op_id and slot:
+                    op2slot_fixes[op_id].append({"mode": mode, "slot": slot, "wl": wl, "wu": wu})
+                    if mode == "hard":
+                        softfix_stats["hard_total"] += 1
+                    elif mode == "soft":
+                        softfix_stats["soft_total"] += 1
+
+            
         elif et == "assign":
             provider = ev.get("provider", "UNKprov")
             machine  = ev.get("machine",  "UNKmach")
@@ -263,6 +283,8 @@ def analyze(path, topN=15, idle_threshold=180.0, want_kpis=True):
             e_min    = ev.get("end_min",   ev.get("end"))
             d_min    = ev.get("decision_min", None)
             ep_id    = ev.get("episode_id")
+
+            slot     = ev.get("slot")
 
             if s_min is None or e_min is None:
                 continue
@@ -282,11 +304,13 @@ def analyze(path, topN=15, idle_threshold=180.0, want_kpis=True):
                 "machine": machine,
                 "episode_id": ep_id_i,
                 "idle_before": float(ev.get("idle_before_min", 0.0)),
+                "slot": slot
             }
             assigns_by_machine[key].append(row)
             assigns_by_provider[provider].append(row)
             all_assigns_times.append((s_min, e_min))
             timeline_marks.append((d_min_r, "assign"))
+            assigns_by_episode[ep_id_i].append(row)
 
             # batch grouping
             batches[(ep_id_i, d_min_r)].append({
@@ -339,7 +363,7 @@ def analyze(path, topN=15, idle_threshold=180.0, want_kpis=True):
     # -------- Per-machine (busy/util/idle/overlaps)
     machine_table = []
     
-    machine_mkspan_sum_by_provider = Counter()
+    machine_mkspan_sum_by_provider = defaultdict(float)
 
     for mkey, rows in assigns_by_machine.items():
         rows_sorted = sorted(rows, key=lambda r: (r["start"], r["end"]))
@@ -425,7 +449,7 @@ def analyze(path, topN=15, idle_threshold=180.0, want_kpis=True):
         prov = mkey.split("/", 1)[0] if "/" in mkey else mkey
         machine_mkspan_sum_by_provider[prov] += mkspan
     
-    def _any_assignment_matches(op_id, mach, wl, wu):
+    def _any_assignment_matches_machine(op_id, mach, wl, wu):
         for rows in assigns_by_machine.values():
             for r in rows:
                 if r.get("op_id") == op_id and r.get("machine") == mach:
@@ -434,23 +458,50 @@ def analyze(path, topN=15, idle_threshold=180.0, want_kpis=True):
                         return True
         return False
 
+    def _any_assignment_matches_slot(op_id, slot, wl, wu):
+        for rows in assigns_by_machine.values():
+            for r in rows:
+                if r.get("op_id") == op_id and r.get("slot") == slot:
+                    s = r.get("start", None)
+                    if s is not None and wl <= float(s) < wu:
+                        return True
+        return False
+
     soft_hits = 0
     hard_hits = 0
-    for op_id, recs in softfix_index.items():
+
+    # op2mach fixes (soft/hard) 
+    for op_id, recs in op2mach_fixes.items():
         for rec in recs:
-            mode = rec["mode"].lower()
+            mode = rec["mode"]
             mach = rec["mach"]
-            wl, wu = float(rec["wl"]), float(rec["wu"])
-            hit = _any_assignment_matches(op_id, mach, wl, wu)
-            if mode in ("soft", "advisory"):
+            wl, wu = rec["wl"], rec["wu"]
+            hit=False
+            if wl is not None and wu is not None:
+                hit = _any_assignment_matches_machine(op_id, mach, wl, wu)
+            if mode == "soft":
                 if hit: soft_hits += 1
-            elif mode in ("hard", "sticky"):
+            elif mode == "hard":
                 if hit: hard_hits += 1
+
+    # op2slot fixes (hard/soft) 
+    for op_id, recs in op2slot_fixes.items():
+        for rec in recs:
+            mode = rec["mode"]
+            slot = rec["slot"]
+            wl, wu = rec["wl"], rec["wu"]
+            hit = False
+            if wl is not None and wu is not None:
+                hit = _any_assignment_matches_slot(op_id, slot, wl, wu)
+            if mode == "hard":
+                if hit: hard_hits += 1
+            elif mode == "soft":
+                if hit: soft_hits += 1
 
     softfix_stats["soft_hit"] = soft_hits
     softfix_stats["hard_hit"] = hard_hits
-    softfix_stats["soft_miss"] = max(0, softfix_stats["soft_total"] - softfix_stats["soft_hit"])
-    softfix_stats["hard_miss"] = max(0, softfix_stats["hard_total"] - softfix_stats["hard_hit"])
+    softfix_stats["soft_miss"] = max(0, softfix_stats["soft_total"] - soft_hits)
+    softfix_stats["hard_miss"] = max(0, softfix_stats["hard_total"] - hard_hits)
 
     # -------- Per-provider
     provider_table = []
@@ -520,6 +571,19 @@ def analyze(path, topN=15, idle_threshold=180.0, want_kpis=True):
         print(f"  {ok}/{ws} ({pct(ok, ws):.1f}%) assign starts fall inside the nearest snapshot window.")
     else:
         print("  no decision-local snapshots to compare.")
+
+    print("\n=== EPISODES (per-episode makespan) ===")
+    if assigns_by_episode:
+        ep_header = f"{'episode':>7} {'assigns':>7} {'first':>10} {'last':>10} {'mkspan':>9}"
+        print(ep_header); print("-"*len(ep_header))
+        for ep_id in sorted(assigns_by_episode.keys()):
+            rows = assigns_by_episode[ep_id]
+            first = min(r["start"] for r in rows)
+            last  = max(r["end"]   for r in rows)
+            mk    = last - first if last > first else 0.0
+            print(f"{ep_id:7d} {len(rows):7d} {first:10.1f} {last:10.1f} {mk:9.1f}")
+    else:
+        print("no episode assignments")
 
     # ---- Machines ----
     print("\n=== MACHINES (top by assigns) ===")
@@ -720,6 +784,11 @@ def analyze(path, topN=15, idle_threshold=180.0, want_kpis=True):
             util_work   = 100.0 * row["utilization_working"]
             print(f"  {row['provider']}: util_sum(machine_mkspans)={util_sum_mk:.1f}%  util_union(windows)={util_work:.1f}%  "
                   f"(cap_sum_mkspans={row['capacity_sum_machine_mkspans']:.1f}m, cap_union_windows={row['capacity_union_windows']:.1f}m)")
+            
+    if raw_fix_counts:
+            print("\nFix events by scope/mode (raw):")
+            for (scp, md), cnt in sorted(raw_fix_counts.items()):
+                print(f"  {scp}/{md}: {cnt}")
 
     return machine_table, provider_table
 

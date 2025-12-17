@@ -112,7 +112,7 @@ class SimpleRequestGenerator:
                     "now": float(now),
                     "request_id": req_id,
                     "N_parts": int(N),
-                    "sequence": seq,                       # λίστα services
+                    "sequence": seq,                       # service types
                     "proc_multipliers": multipliers,       # ή None
                     "due_min": float(due_min) if due_min is not None else None,
                     "due_max": float(due_max) if due_max is not None else None,
@@ -166,7 +166,7 @@ class FJSPEnv:
         t0_iso: str = "2024-12-01 00:00",
         horizon_minutes: int = 30*24*60,
         max_episode_minutes: Optional[int] = 10*24*60,
-        horizon_step_minutes: float = 240,
+        horizon_step_minutes: float = 360,
         invalid_action_penalty: float = -1.0,
         noop_penalty: float = -0.5,
         back_to_back_bonus: float = 0.2,
@@ -215,7 +215,7 @@ class FJSPEnv:
 
         # SOFT params (bias-only)
         self.softfix_beta = getattr(self, "softfix_beta", 1.5)                 # strength of bias in rollout
-        self.softfix_ttl_min = getattr(self, "softfix_ttl_min", 360.0)         # general TTL for soft
+        self.softfix_ttl_min = getattr(self, "softfix_ttl_min", 1.5 * self.horizon_step)         # general TTL for soft
         self.softfix_ttl_current_min = getattr(self, "softfix_ttl_current_min", 30.0)  
         self.softfix_margin = getattr(self, "softfix_margin", 0.05)
         self.softfix_max_per_machine = getattr(self, "softfix_max_per_machine", 2)
@@ -238,6 +238,9 @@ class FJSPEnv:
             raise ValueError("FJSPEnv: Provide either an initial graph 'g' or an InstanceSource.")
         
         self._pending_hard = {}
+
+        self.stats_epoch.setdefault("soft_active", 0)
+        self.stats_epoch.setdefault("hard_active", 0)
 
 
     # -------------------------
@@ -385,6 +388,21 @@ class FJSPEnv:
             "slots_per_machine_next": slots_next
         })
 
+    def _log_fix_housekeeping(self):
+        try:
+            soft_map = self.fixed_constraints.get("op2mach_soft", {})
+            hard_set = self.fixed_constraints.get("op2slot", set())
+            self.stats_epoch["soft_active"] = int(len(soft_map))
+            self.stats_epoch["hard_active"] = int(len(hard_set))
+            self._log_jsonl({
+                "type": "fix_housekeeping",
+                "now": float(self.now),
+                "soft_active": int(self.stats_epoch["soft_active"]),
+                "hard_active": int(self.stats_epoch["hard_active"])
+            })
+        except Exception:
+            pass
+
 
 
 
@@ -461,6 +479,18 @@ class FJSPEnv:
         next_wu = next_wl + self.horizon_minutes
         return float(next_wl), float(next_wu)
     
+    # FJSP_Spanish_Pilot/rl/env_fjsp.py
+
+    def _next_waiting_op_of_part(self, part_id: str):
+        
+        ops_seq = self.g.part_ops.get(part_id, [])
+        for oid in ops_seq:
+            o = self.g.operations.get(oid, None)
+            if o is not None and o.status == OpStatus.WAITING:
+                return o
+        return None
+
+    
     def get_active_soft_fixes(self, with_modes: bool = False):
 
         """
@@ -487,7 +517,7 @@ class FJSPEnv:
             (No "advisory"/"sticky" modes in the new model.)
         """
         now = float(self.now)
-        ttl_min = float(getattr(self, "softfix_ttl_min", 360.0))
+        ttl_min = float(getattr(self, "softfix_ttl_min", 1.5 * self.horizon_step))
         wl, wu = self._current_window()
         width = float(wu - wl)
         margin_abs = float(getattr(self, "softfix_margin", 0.05)) * width
@@ -700,17 +730,18 @@ class FJSPEnv:
                 "op": op_id,
                 "machine": mach_id,
                 "target_window": [float(wl), float(wu)],
-                "ttl_min": float(getattr(self, "softfix_ttl_min", 360.0)),
+                "ttl_min": float(self.softfix_ttl_min),
                 "episode_id": int(getattr(self, "episode_id", -1)),
                 "decision_min": float(self.now),
             })
         except Exception:
             pass
+        self._log_fix_housekeeping()
 
 
 
 
-    def register_fix_op2slot(self, op_id: str, slot_id: str, for_next_window: bool = True):
+    def register_fix_op2slot(self, op_id: str, slot_id: str, for_next_window: bool = False):
         wl, wu = self._next_window_bounds() if for_next_window else self._current_window()
 
         # meta
@@ -729,9 +760,11 @@ class FJSPEnv:
             "op": op_id,
             "slot": slot_id,
             "target_window": [float(wl), float(wu)],
+            "ttl_min": float(self.softfix_ttl_min),
             "episode_id": int(getattr(self, "episode_id", -1)),
             "decision_min": float(self.now),
         })
+        self._log_fix_housekeeping()
 
     
     def _clear_obsolete_fixes(self):
@@ -1051,6 +1084,87 @@ class FJSPEnv:
             pass
 
 
+    
+    @torch.no_grad()
+    def _apply_fixes_from_tail(self, window_tails, fix_topk_slots: int = 2) -> int:
+        """
+        Promote a few HARD (op, slot) fixes for the NEXT window using only tail observations.
+        Model-free: score = smallest slot distance (sooner start is better).
+        Returns how many fixes were registered.
+        """
+        try:
+            k_global = int(fix_topk_slots or 0)
+        except Exception:
+            k_global = 0
+        if k_global <= 0:
+            return 0
+
+        total_fixes = 0
+        global_seen = set()  # avoid duplicate (op,slot) across multiple tails
+
+        for tail in (window_tails or []):
+            try:
+                # guard: must have actions and at least one valid
+                if not hasattr(tail, "action_ids") or tail.action_ids.numel() == 0:
+                    continue
+                if not hasattr(tail, "valid_mask") or (not tail.valid_mask.any().item()):
+                    continue
+                if not hasattr(tail, "slot_feats") or tail.slot_feats.numel() == 0:
+                    continue
+
+                action_ids = tail.action_ids        # [A, 2] -> (i_wait, j_slot)
+                valid_mask = tail.valid_mask.bool() # [A]
+                # score by "distance to slot start" (col 3 per your _slot_feature)
+                slot_dist = tail.slot_feats[action_ids[:, 1], 3]  # [A]
+
+                # keep only valid & finite
+                finite = torch.isfinite(slot_dist)
+                keep = valid_mask & finite
+                if not keep.any().item():
+                    continue
+
+                cand_idx = torch.nonzero(keep, as_tuple=False).view(-1)      # indices into A
+                cand_scores = slot_dist[cand_idx]                            # smaller is better
+                # pick k smallest -> topk over negative
+                k = int(min(k_global, cand_idx.numel()))
+                if k <= 0:
+                    continue
+                top = torch.topk(-cand_scores, k)                            # maximize -score
+                sel_idx = cand_idx[top.indices]                              # indices in A
+
+                # register HARD fixes for NEXT window
+                local_seen = set()
+                for a_idx_t in sel_idx.tolist():
+                    oi, sj = action_ids[a_idx_t].tolist()
+                    # bounds
+                    if not (0 <= oi < len(tail.op_ids)) or not (0 <= sj < len(tail.slot_ids)):
+                        continue
+                    op_id = tail.op_ids[oi]
+                    slot_id = tail.slot_ids[sj]
+                    key = (op_id, slot_id)
+                    if (key in local_seen) or (key in global_seen):
+                        continue
+                    local_seen.add(key)
+                    global_seen.add(key)
+
+                    # this should emit: {"type":"fix","mode":"hard","scope":"op2slot", ...}
+                    try:
+                        self.register_fix_op2slot(op_id, slot_id, for_next_window=True)
+                        total_fixes += 1
+                    except Exception as e:
+                        
+                        try:
+                            self._log_jsonl({"type": "tail_fix_error", "op": op_id, "slot": slot_id, "err": str(e)})
+                        except Exception:
+                            pass
+
+            except Exception as e:
+                try:
+                    self._log_jsonl({"type": "tail_promote_error_obs", "err": str(e)})
+                except Exception:
+                    pass
+
+        return total_fixes
 
 
     def _score_op_machine(self, op_id: str, mid: str) -> float:
@@ -1185,7 +1299,7 @@ class FJSPEnv:
         return (best_mid, best_score) if best_mid is not None else None
     
     def _estimate_duration(self, op_id: str, mid: str) -> float:
-        # 1) από op-specific per-machine πίνακα
+        
         o = self.g.operations[op_id]
         if hasattr(o, "proc_time_by_machine") and o.proc_time_by_machine:
             dt = o.proc_time_by_machine.get(mid, None)
@@ -1203,7 +1317,7 @@ class FJSPEnv:
         if hasattr(o, "duration") and (o.duration is not None):
             return float(o.duration)
 
-        return 1.0  # ασφαλές default
+        return 1.0  
     
     def _earliest_start_on_machine(self, op_id: str, mid: str, at: float) -> float:
         
@@ -1483,12 +1597,25 @@ class FJSPEnv:
             except Exception:
                 wl, wu = (self.now, self.now)
 
-            next_obs = self.obs_builder.build(
-                self.g, self.now,
-                window=(wl, wu),
-                fixed_constraints=self.fixed_constraints,
-                transition_matrix=self.transition_matrix
-            )
+            try:
+                next_obs = self.obs_builder.build(
+                    self.g, self.now,
+                    window=(wl, wu),
+                    fixed_constraints=self.fixed_constraints,
+                    transition_matrix=self.transition_matrix
+                )
+            except Exception as e:
+                self._log_jsonl({"type": "build_error", "err": str(e), "now": float(self.now)})
+                # Full refresh και "σφιχτό" mask
+                self.refresher.refresh_all(self.now)
+                wl, wu = self._current_window()
+                next_obs = self.obs_builder.build(
+                    self.g, self.now,
+                    window=(wl, wu),
+                    fixed_constraints=self.fixed_constraints,
+                    transition_matrix=self.transition_matrix
+                )
+
             try:
                 self._apply_stricter_mask_minimal(next_obs)  
             except Exception:
@@ -1507,12 +1634,25 @@ class FJSPEnv:
             except Exception:
                 wl, wu = (self.now, self.now)
 
-            next_obs = self.obs_builder.build(
-                self.g, self.now,
-                window=(wl, wu),
-                fixed_constraints=self.fixed_constraints,
-                transition_matrix=self.transition_matrix
-            )
+            try:
+                next_obs = self.obs_builder.build(
+                    self.g, self.now,
+                    window=(wl, wu),
+                    fixed_constraints=self.fixed_constraints,
+                    transition_matrix=self.transition_matrix
+                )
+            except Exception as e:
+                self._log_jsonl({"type": "build_error", "err": str(e), "now": float(self.now)})
+                # Full refresh και "σφιχτό" mask
+                self.refresher.refresh_all(self.now)
+                wl, wu = self._current_window()
+                next_obs = self.obs_builder.build(
+                    self.g, self.now,
+                    window=(wl, wu),
+                    fixed_constraints=self.fixed_constraints,
+                    transition_matrix=self.transition_matrix
+                )
+
             try:
                 self._apply_stricter_mask_minimal(next_obs)  
             except Exception:
@@ -1533,12 +1673,24 @@ class FJSPEnv:
             except Exception:
                 wl, wu = (self.now, self.now)
 
-            next_obs = self.obs_builder.build(
-                self.g, self.now,
-                window=(wl, wu),
-                fixed_constraints=self.fixed_constraints,
-                transition_matrix=self.transition_matrix
-            )
+            try:
+                next_obs = self.obs_builder.build(
+                    self.g, self.now,
+                    window=(wl, wu),
+                    fixed_constraints=self.fixed_constraints,
+                    transition_matrix=self.transition_matrix
+                )
+            except Exception as e:
+                self._log_jsonl({"type": "build_error", "err": str(e), "now": float(self.now)})
+                # Full refresh και "σφιχτό" mask
+                self.refresher.refresh_all(self.now)
+                wl, wu = self._current_window()
+                next_obs = self.obs_builder.build(
+                    self.g, self.now,
+                    window=(wl, wu),
+                    fixed_constraints=self.fixed_constraints,
+                    transition_matrix=self.transition_matrix
+                )
             try:
                 self._apply_stricter_mask_minimal(next_obs)  
             except Exception:
@@ -1600,12 +1752,24 @@ class FJSPEnv:
             except Exception:
                 wl, wu = (self.now, self.now + self.horizon_minutes)
 
-            next_obs = self.obs_builder.build(
-                 self.g, self.now,
-                 window=(wl, wu),
-                 fixed_constraints=self.fixed_constraints,
-                 transition_matrix=self.transition_matrix
-             )
+            try:
+                next_obs = self.obs_builder.build(
+                    self.g, self.now,
+                    window=(wl, wu),
+                    fixed_constraints=self.fixed_constraints,
+                    transition_matrix=self.transition_matrix
+                )
+            except Exception as e:
+                self._log_jsonl({"type": "build_error", "err": str(e), "now": float(self.now)})
+                # Full refresh και "σφιχτό" mask
+                self.refresher.refresh_all(self.now)
+                wl, wu = self._current_window()
+                next_obs = self.obs_builder.build(
+                    self.g, self.now,
+                    window=(wl, wu),
+                    fixed_constraints=self.fixed_constraints,
+                    transition_matrix=self.transition_matrix
+                )
             info = {"rejected": True, "reject_reason": reason, "now": self.now, "window": (wl, wu)}
             return next_obs, float(self.invalid_action_penalty), self._done, info
 
@@ -1654,6 +1818,7 @@ class FJSPEnv:
             "op_type": o.op_type,
             "machine": m_id_pre,
             "provider": prov_pre,
+            "slot": slot_id,
             "start_min": float(start), "start_iso": fmt_ts(self.g.t0, start),
             "end_min": float(end), "end_iso": fmt_ts(self.g.t0, end),
             "dur_min": float(dur),
@@ -1683,14 +1848,17 @@ class FJSPEnv:
         # HARD escalation
         
         near1, near2 = self._suggest_near_fix_thresholds(m_id_pre, float(env_wl), float(env_wu))
-        
         if (lag_to_start <= near1 + 1e-6) and (lag_to_start > near2 + 1e-6):
-            self.register_fix_op2mach(op_id, m_id_pre, for_next_window=False)
+            try:
+                nxt = self._next_waiting_op_of_part(o.part_id)
+                if nxt is not None:
+                    self.register_fix_op2mach(nxt.oid, m_id_pre, for_next_window=True)
+            except Exception:
+                pass
             try:
                 self._stage1_mark_soft_pending_hard(op_id, slot_id, start, decision_time)
             except Exception:
                 pass
-        
 
         reward = -float(dur)
         if idle_gap <= 1e-6:
@@ -1728,12 +1896,24 @@ class FJSPEnv:
         # terminate?
         self._done = self._episode_time_exceeded() or self._no_more_work_soon()
 
-        next_obs = self.obs_builder.build(
-                self.g, self.now,
-                window=(wl, wu),
-                fixed_constraints=self.fixed_constraints,
-                transition_matrix=self.transition_matrix
-            )
+        try:
+            next_obs = self.obs_builder.build(
+                    self.g, self.now,
+                    window=(wl, wu),
+                    fixed_constraints=self.fixed_constraints,
+                    transition_matrix=self.transition_matrix
+                )
+        except Exception as e:
+                self._log_jsonl({"type": "build_error", "err": str(e), "now": float(self.now)})
+                # Full refresh και "σφιχτό" mask
+                self.refresher.refresh_all(self.now)
+                wl, wu = self._current_window()
+                next_obs = self.obs_builder.build(
+                    self.g, self.now,
+                    window=(wl, wu),
+                    fixed_constraints=self.fixed_constraints,
+                    transition_matrix=self.transition_matrix
+                )
         try:
                 self._apply_stricter_mask_minimal(next_obs)
         except Exception:
@@ -1835,12 +2015,24 @@ class FJSPEnv:
                 pass
 
        
-        next_obs = self.obs_builder.build(
-            self.g, self.now,
-            window=(wl, wu),
-            fixed_constraints=self.fixed_constraints,
-            transition_matrix=self.transition_matrix
-        )
+        try:
+            next_obs = self.obs_builder.build(
+                    self.g, self.now,
+                    window=(wl, wu),
+                    fixed_constraints=self.fixed_constraints,
+                    transition_matrix=self.transition_matrix
+                )
+        except Exception as e:
+                self._log_jsonl({"type": "build_error", "err": str(e), "now": float(self.now)})
+                # Full refresh και "σφιχτό" mask
+                self.refresher.refresh_all(self.now)
+                wl, wu = self._current_window()
+                next_obs = self.obs_builder.build(
+                    self.g, self.now,
+                    window=(wl, wu),
+                    fixed_constraints=self.fixed_constraints,
+                    transition_matrix=self.transition_matrix
+                )
 
         
         try:
@@ -1925,7 +2117,7 @@ class FJSPEnv:
         """
         try:
             mid = self.g.slots[slot_id].machine_id
-            self.register_fix_op2mach(str(op_id), str(mid), for_next_window=False)
+            self.register_fix_op2mach(str(op_id), str(mid))
         except Exception:
             pass
         

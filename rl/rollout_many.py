@@ -7,6 +7,29 @@ from utils.tensors import hetero_to_device, obs_to_device
 
 NOOP_ID = -1
 
+# --- helper: apply hard fixes from tails when a roll is detected 
+def _maybe_apply_tails_on_roll(env, window_tails, prev_window, new_window):
+    """If window changed and we have tails, promote them to HARD op2slot fixes."""
+    try:
+        if (prev_window is not None) and (new_window is not None) and (prev_window != new_window) and window_tails:
+            fix_topk = int(getattr(env, "fix_topk_slots", 2))  
+            try:
+                env._apply_fixes_from_tail(window_tails, fix_topk_slots=fix_topk)
+                env._log_jsonl({
+                    "type": "tail_promote",
+                    "prev_window": [float(prev_window[0]), float(prev_window[1])],
+                    "new_window":  [float(new_window[0]),  float(new_window[1])],
+                    "tails_promoted": len(window_tails),
+                    "fix_topk_slots": fix_topk
+                })
+            finally:
+                window_tails.clear()
+    except Exception as e:
+        try:
+            env._log_jsonl({"type": "tail_promote_error", "err": str(e)})
+        except Exception:
+            pass
+
 @torch.no_grad()
 def rollout_many(env, model, obs_builder, target_steps: int, max_ep_len: int, device: str = "cpu"):
     transitions = []
@@ -35,7 +58,8 @@ def rollout_many(env, model, obs_builder, target_steps: int, max_ep_len: int, de
             obs_cpu = obs                     
             obs_dev  = obs_to_device(obs_cpu, device)
 
-            # ---- Encode & value (στο device)
+
+            # ---- Encode & value 
             data = obs_builder.build_heterodata(env.g, obs_dev)
             data = hetero_to_device(data, device)
             h, op_emb, slot_emb, mach_emb = model.encode(data)
@@ -45,9 +69,34 @@ def rollout_many(env, model, obs_builder, target_steps: int, max_ep_len: int, de
             no_valid = (obs_cpu.valid_mask.numel() == 0) or (not obs_cpu.valid_mask.any().item())
             if no_valid:
                 next_obs, r, done, info = env.noop_step(obs_cpu, penalty=getattr(env, "noop_penalty", -0.1))
-                if isinstance(info, dict) and ("window" in info) and (curr_window is not None) and (info["window"] != curr_window):
-                    window_tails.append(obs_cpu)
-                    curr_window = info["window"]
+
+                # detect roll robustly 
+                prev_window = curr_window
+                new_window = None
+                try:
+                    if isinstance(info, dict) and ("window" in info):
+                        new_window = info["window"]
+                    else:
+                        wl1, wu1 = env._current_window()
+                        new_window = (wl1, wu1)
+                except Exception:
+                    new_window = prev_window
+
+                try:
+                    wl, wu = env._current_window()
+                    now_min = float(getattr(obs_cpu, "now", env.now))
+                    rem = float(wu) - now_min
+                    tail_margin = float(getattr(env, "tail_margin_min", 20.0))
+                    if rem <= tail_margin:
+                        last_tail_win = window_tails[-1].window if (window_tails and hasattr(window_tails[-1], "window")) else None
+                        if last_tail_win != (wl, wu):
+                            window_tails.append(obs_cpu)
+                except Exception:
+                    pass
+
+                
+                _maybe_apply_tails_on_roll(env, window_tails, prev_window, new_window)
+                curr_window = new_window
 
                 transitions.append({
                     "obs": obs_cpu,  
@@ -65,6 +114,8 @@ def rollout_many(env, model, obs_builder, target_steps: int, max_ep_len: int, de
                 if done or total_steps >= target_steps:
                     break
                 continue
+
+            
 
             # Normal action: policy logits
             logits = model.pairwise_logits(
@@ -84,9 +135,35 @@ def rollout_many(env, model, obs_builder, target_steps: int, max_ep_len: int, de
 
             if logits.numel() == 0 or (not torch.isfinite(logits).any().item()):
                 next_obs, r, done, info = env.noop_step(obs_cpu, penalty=getattr(env, "noop_penalty", -0.1))
-                if isinstance(info, dict) and ("window" in info) and (curr_window is not None) and (info["window"] != curr_window):
-                    window_tails.append(obs_cpu)
-                    curr_window = info["window"]
+
+                prev_window = curr_window
+                new_window = None
+                try:
+                    if isinstance(info, dict) and ("window" in info):
+                        new_window = info["window"]
+                    else:
+                        wl1, wu1 = env._current_window()
+                        new_window = (wl1, wu1)
+                except Exception:
+                    new_window = prev_window
+
+               
+                try:
+                    wl, wu = env._current_window()
+                    now_min = float(getattr(obs_cpu, "now", env.now))
+                    rem = float(wu) - now_min
+                    tail_margin = float(getattr(env, "tail_margin_min", 20.0))
+                    if rem <= tail_margin:
+                        last_tail_win = window_tails[-1].window if (window_tails and hasattr(window_tails[-1], "window")) else None
+                        if last_tail_win != (wl, wu):
+                            window_tails.append(obs_cpu)
+                except Exception:
+                    pass
+
+                
+                _maybe_apply_tails_on_roll(env, window_tails, prev_window, new_window)
+                curr_window = new_window
+
                 transitions.append({
                     "obs": obs_cpu,
                     "action": torch.tensor(NOOP_ID, dtype=torch.long),
@@ -112,7 +189,7 @@ def rollout_many(env, model, obs_builder, target_steps: int, max_ep_len: int, de
             biased_candidates = torch.zeros(0, dtype=torch.bool, device=logits.device)
             if soft_map and torch.isfinite(logits).all().item():
                 slot_mids = [env.g.slots[sid].machine_id for sid in obs_cpu.slot_ids]
-                action_ids_t = obs_cpu.action_ids  # indices (CPU ok για read .tolist())
+                action_ids_t = obs_cpu.action_ids  
                 A = int(action_ids_t.size(0))
                 bias = torch.zeros(A, dtype=torch.float32, device=logits.device)
                 for a in range(A):
@@ -132,6 +209,8 @@ def rollout_many(env, model, obs_builder, target_steps: int, max_ep_len: int, de
                 else:
                     log_mean_beta = 0.0
 
+            
+
             # ----- sample action -----
             dist = Categorical(logits=logits)
             a_id = dist.sample()
@@ -139,7 +218,7 @@ def rollout_many(env, model, obs_builder, target_steps: int, max_ep_len: int, de
 
             next_obs, r, done, info = env.step(int(a_id.item()), obs_cpu)
 
-            # Log whether the sampled action received bias
+            
             selected_biased = False
             try:
                 if isinstance(biased_candidates, torch.Tensor):
@@ -161,10 +240,34 @@ def rollout_many(env, model, obs_builder, target_steps: int, max_ep_len: int, de
             except Exception:
                 pass
 
-            # Detect window roll after action
-            if isinstance(info, dict) and ("window" in info) and (curr_window is not None) and (info["window"] != curr_window):
-                window_tails.append(obs_cpu)
-                curr_window = info["window"]
+           
+            prev_window = curr_window 
+            new_window = None
+            try:
+                if isinstance(info, dict) and ("window" in info):
+                    new_window = info["window"]
+                else:
+                    wl1, wu1 = env._current_window()
+                    new_window = (wl1, wu1)
+            except Exception:
+                new_window = prev_window
+
+            
+            try:
+                wl, wu = env._current_window()
+                now_min = float(getattr(obs_cpu, "now", env.now))
+                rem = float(wu) - now_min
+                tail_margin = float(getattr(env, "tail_margin_min", 20.0))
+                if rem <= tail_margin:
+                    last_tail_win = window_tails[-1].window if (window_tails and hasattr(window_tails[-1], "window")) else None
+                    if last_tail_win != (wl, wu):
+                        window_tails.append(obs_cpu)
+            except Exception:
+                pass
+
+            
+            _maybe_apply_tails_on_roll(env, window_tails, prev_window, new_window)
+            curr_window = new_window
 
             
             transitions.append({

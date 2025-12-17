@@ -44,64 +44,10 @@ def ppo_train(
       - SOFT: bias-only; NEVER registered here. The bias is handled online in rollout_many via env.get_active_soft_fixes().
     """
     model.to(device)
+    setattr(env, "fix_topk_slots", int(fix_topk_slots))
     optimizer = Adam(model.parameters(), lr=lr)
 
-    def _apply_fixes_from_tail(tail_obs):
-
-        """
-        From a tail Obs (just before window roll), optionally register a few HARD (op,slot)
-        pairs for the NEXT window. We do NOT register any SOFT preferences here.
-        """
-
-        if fix_topk_slots <= 0:
-            return
-        with torch.no_grad():
-            
-            obs_cpu = tail_obs
-            
-            obs_dev = obs_to_device(obs_cpu, device)
-
-            data = obs_builder.build_heterodata(env.g, obs_dev)
-            data = hetero_to_device(data, device)
-            h, op_emb, slot_emb, mach_emb = model.encode(data)
-
-            action_ids = obs_dev.action_ids
-            valid_mask = obs_dev.valid_mask
-            A = int(action_ids.size(0))
-            if A == 0 or (not valid_mask.any().item()):
-                return
-
-            if hasattr(model, "fixing_logits_masked"):
-                try:
-                    fix_logits, mask = model.fixing_logits_masked(op_emb, slot_emb, action_ids, valid_mask)
-                    if fix_logits.numel() > 0 and torch.isfinite(fix_logits).any().item():
-                        finite = torch.isfinite(fix_logits)
-                        m = mask & finite
-                        if m.any():
-                            scores = torch.full_like(fix_logits, -torch.inf)
-                            scores[m] = fix_logits[m]
-                            k = min(fix_topk_slots, scores.numel())
-                            topv, topi = torch.topk(scores, k)
-
-                            seen = set()
-                            for i in range(topi.numel()):
-                                a_idx = int(topi[i].item())
-                                sc = float(topv[i].item())
-                                if not (sc == sc):  # NaN guard
-                                    continue
-                                oi, sj = action_ids[a_idx].tolist()
-                                if oi < 0 or sj < 0:
-                                    continue
-                                op_id = obs_cpu.op_ids[oi]
-                                slot_id = obs_cpu.slot_ids[sj]
-                                key = (op_id, slot_id)
-                                if key in seen:
-                                    continue
-                                seen.add(key)
-                                # HARD for next window 
-                                env.register_fix_op2slot(op_id, slot_id, for_next_window=True)
-                except Exception:
-                    pass
+    
 
     for upd in range(1, updates + 1):
         # 1) Rollout collection (+ window tails)
@@ -114,10 +60,6 @@ def ppo_train(
         buf = RolloutBufferFJSP()
         buf.extend(transitions)
 
-        # Apply only HARD (op,slot) fixes to NEXT window using tails 
-        if window_tails:
-            for tail_obs in window_tails:
-                _apply_fixes_from_tail(tail_obs)
 
         # 2) GAE / returns
         buf.finalize_gae(gamma=gamma, lam=gae_lambda, device=device)

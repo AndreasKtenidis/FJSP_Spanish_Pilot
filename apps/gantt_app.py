@@ -4,6 +4,7 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 import plotly.express as px
+#from streamlit.runtime.scriptrunner import add_script_run_ctx  
 
 st.set_page_config(page_title="FJSP Gantt", layout="wide")
 
@@ -94,7 +95,7 @@ if autorefresh_sec > 0:
     st.experimental_set_query_params(_=datetime.utcnow().isoformat())
     st.rerun()  
 st_autorefresh = st.experimental_memo 
-from streamlit.runtime.scriptrunner import add_script_run_ctx  
+
 _ = st.rerun()  
 st.runtime.legacy_caching.clear_cache()
 

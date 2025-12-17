@@ -14,7 +14,7 @@ class OpStatus(str, Enum):
 @dataclass
 class Provider:
     pid: str  # e.g., "Techniker"
-    # add locality vectors/attributes later if needed
+    # we will add locality vectors/attributes later if needed
 
 @dataclass
 class Machine:

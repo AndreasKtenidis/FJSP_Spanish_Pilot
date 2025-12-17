@@ -75,7 +75,7 @@ class FactoryLoader:
                 windows=wins
             ))
 
-        # --- Transition matrix ---
+        # Transition matrix 
         trans = js.get("transition_minutes", None)
         if trans is None:
             provs = list(seen_provs.keys())
