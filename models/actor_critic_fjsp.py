@@ -1,3 +1,5 @@
+#αctor_critic_fjsp.py
+
 import torch
 import torch.nn as nn
 from FJSP_Spanish_Pilot.models.hetero_fjsp_gat import HeteroGATv2FJSP
@@ -190,8 +192,6 @@ class ActorCriticFJSP(nn.Module):
             action_ids = action_ids.to(device)
         if isinstance(slot2mach_idx, torch.Tensor):
             slot2mach_idx = slot2mach_idx.to(device)
-        if isinstance(valid_mask, torch.Tensor):
-            valid_mask = valid_mask.to(device)
         if op_emb.numel() == 0 or mach_emb.numel() == 0 or action_ids.numel() == 0:
             return torch.empty(0, device=device, dtype=dtype)
         A = action_ids.size(0); out = []

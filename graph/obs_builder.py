@@ -103,7 +103,7 @@ class ObservationBuilder:
             return default
 
     def _check_nonneg_int(self, t: torch.Tensor, name: str):
-        t = torch.as_tensor(t, dtype=torch.long)  # auto-cast από list
+        t = torch.as_tensor(t, dtype=torch.long)  
         assert t.dtype == torch.long, f"{name} must be long"
         if t.numel():
             assert (t >= 0).all().item(), f"{name} has negative values"
@@ -121,6 +121,19 @@ class ObservationBuilder:
         # start <= end
         ends = torch.maximum(sl_ends, sl_starts)
         return sl_starts, ends
+    
+    def _assert_edge_index(self, edge_index: torch.Tensor, num_src: int, num_dst: int, name: str):
+        assert edge_index.dtype == torch.long, f"{name} must be torch.long"
+        assert edge_index.ndim == 2 and edge_index.size(0) == 2, f"{name} shape must be [2,E]"
+        if edge_index.numel() == 0:
+            return
+        mn = int(edge_index.min().item())
+        assert mn >= 0, f"{name} has negative index: {mn}"
+        src_max = int(edge_index[0].max().item())
+        dst_max = int(edge_index[1].max().item())
+        assert src_max < num_src, f"{name} src_max {src_max} >= num_src {num_src}"
+        assert dst_max < num_dst, f"{name} dst_max {dst_max} >= num_dst {num_dst}"
+
 
 
     # -----------------------
@@ -224,6 +237,12 @@ class ObservationBuilder:
                 action_ids_t = action_ids_t.view(-1, 2)
 
             valid_mask_t = torch.as_tensor(valid, dtype=torch.bool, device=CPU).view(-1)
+        
+        if action_ids_t.numel() > 0:
+            assert action_ids_t[:,0].min().item() >= 0
+            assert action_ids_t[:,1].min().item() >= 0
+            assert action_ids_t[:,0].max().item() < len(waiting_op_ids), "i_wait out of range"
+            assert action_ids_t[:,1].max().item() < len(slot_ids), "j_slot out of range"
 
             
             A = int(action_ids_t.size(0))
@@ -256,6 +275,10 @@ class ObservationBuilder:
 
         op_feats   = self._check_feats(op_feats, "op_feats")
         slot_feats = self._check_feats(slot_feats, "slot_feats")
+
+        assert torch.isfinite(op_feats).all().item(), "op_feats has NaN/Inf"
+        assert torch.isfinite(slot_feats).all().item(), "slot_feats has NaN/Inf"
+
 
         # sanitize bounds 
         if slot_feats.numel() > 0:
@@ -291,6 +314,7 @@ class ObservationBuilder:
             idx_maps=idx_maps,
             window=(wl, wu) if (window is not None) else None
         )
+        
 
 
 
@@ -303,7 +327,7 @@ class ObservationBuilder:
         # ----- node features -----
         # op:features 
         if obs.all_op_ids:
-            op_all_rows = [self._op_feature(g, oid, obs.now) for oid in obs.all_op_ids]  # λίστες με 5 floats
+            op_all_rows = [self._op_feature(g, oid, obs.now) for oid in obs.all_op_ids] 
             op_all_feats = torch.as_tensor(op_all_rows, dtype=torch.float32, device=CPU).contiguous()
         else:
             op_all_feats = torch.empty((0, 5), dtype=torch.float32, device=CPU).contiguous()
@@ -314,7 +338,7 @@ class ObservationBuilder:
 
         # machines
         if obs.machine_ids:
-            mach_rows = [self._machine_feature(g, mid) for mid in obs.machine_ids]  # λίστες floats
+            mach_rows = [self._machine_feature(g, mid) for mid in obs.machine_ids]  
             mach_feats = torch.as_tensor(mach_rows, dtype=torch.float32, device=CPU).contiguous()
         else:
             mach_feats = torch.empty((0, 2), dtype=torch.float32, device=CPU).contiguous()
@@ -347,9 +371,13 @@ class ObservationBuilder:
                 if prev_oid in idx['op'] and oid in idx['op']:
                     prec_src.append(idx['op'][prev_oid]); prec_dst.append(idx['op'][oid])
         if prec_src:
-            data['op', 'prec', 'op'].edge_index = torch.tensor([prec_src, prec_dst], dtype=torch.long, device=CPU).contiguous()
+            ei= data['op', 'prec', 'op'].edge_index = torch.tensor([prec_src, prec_dst], dtype=torch.long, device=CPU).contiguous()
+            self._assert_edge_index(ei, num_src=data['op'].x.size(0), num_dst=data['op'].x.size(0), name="op-prec-op")
+
         else:
-            data['op', 'prec', 'op'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
+            ei=data['op', 'prec', 'op'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
+            self._assert_edge_index(ei, num_src=data['op'].x.size(0), num_dst=data['op'].x.size(0), name="op-prec-op")
+
 
         # 2) candidate: op <-> slot (only valid)
         cand_src, cand_dst = [], []
@@ -363,9 +391,15 @@ class ObservationBuilder:
                     if oid in idx['op']:
                         cand_src.append(idx['op'][oid]); cand_dst.append(j)
         if cand_src:
-            data['op', 'cand', 'slot'].edge_index = torch.tensor([cand_src, cand_dst], dtype=torch.long, device=CPU).contiguous()
+            ei=data['op', 'cand', 'slot'].edge_index = torch.tensor([cand_src, cand_dst], dtype=torch.long, device=CPU).contiguous()
+            self._assert_edge_index(ei, num_src=data['op'].x.size(0), num_dst=data['slot'].x.size(0), name="op-cand-slot")
+
         else:
-            data['op', 'cand', 'slot'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
+            ei=data['op', 'cand', 'slot'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
+            self._assert_edge_index(ei, num_src=data['op'].x.size(0), num_dst=data['slot'].x.size(0), name="op-cand-slot")
+
+        
+
 
         # 3) slot next (per machine)
         ss_src, ss_dst = [], []
@@ -376,9 +410,13 @@ class ObservationBuilder:
                 if ia is not None and ib is not None:
                     ss_src.append(ia); ss_dst.append(ib)
         if ss_src:
-            data['slot', 'next', 'slot'].edge_index = torch.tensor([ss_src, ss_dst], dtype=torch.long, device=CPU).contiguous()
+            ei=data['slot', 'next', 'slot'].edge_index = torch.tensor([ss_src, ss_dst], dtype=torch.long, device=CPU).contiguous()
+            self._assert_edge_index(ei, num_src=data['slot'].x.size(0), num_dst=data['slot'].x.size(0), name="slot-next-slot")
+
         else:
-            data['slot', 'next', 'slot'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
+            ei=data['slot', 'next', 'slot'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
+            self._assert_edge_index(ei, num_src=data['slot'].x.size(0), num_dst=data['slot'].x.size(0), name="slot-next-slot")
+
 
         # 4) slot -> machine (of)
         so_src, so_dst = [], []
@@ -389,9 +427,12 @@ class ObservationBuilder:
             if islot is not None and imach is not None:
                 so_src.append(islot); so_dst.append(imach)
         if so_src:
-            data['slot', 'of', 'machine'].edge_index = torch.tensor([so_src, so_dst], dtype=torch.long, device=CPU).contiguous()
+            ei=data['slot', 'of', 'machine'].edge_index = torch.tensor([so_src, so_dst], dtype=torch.long, device=CPU).contiguous()
+            self._assert_edge_index(ei, num_src=data['slot'].x.size(0), num_dst=data['machine'].x.size(0), name="slot-of-machine")
+
         else:
-            data['slot', 'of', 'machine'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
+            ei=data['slot', 'of', 'machine'].edge_index = torch.empty((2, 0), dtype=torch.long, device=CPU)
+            self._assert_edge_index(ei, num_src=data['slot'].x.size(0), num_dst=data['machine'].x.size(0), name="slot-of-machine")
 
         # 5) machine -> provider (owned_by)
         mp_src, mp_dst = [], []

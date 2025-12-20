@@ -1,4 +1,67 @@
 # Global mode: "train" (more shaping, less masking) or "prod" (SLA masking on)
+
+model:
+  hidden_dim: 128
+  gnn_out: 64
+  heads: 4
+  dropout: 0.1
+  pair_d: 128
+
+gnn:
+  types: ["op","slot","machine","provider","part"]
+  aggr: "sum"
+  num_layers: 2
+
+ppo:
+  n_steps: 128
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_eps: 0.2
+  vf_coef: 0.5
+  ent_coef: 0.01
+  lr: 3e-4
+  max_grad_norm: 0.5
+  update_epochs: 4
+  minibatch_size: 64
+  
+
+search:
+  P: 8              # parallel candidates
+  horizon_T: 200
+  topK_memory: 10
+  lambda_penalty: 0.1
+
+bias:
+  use_lag_bias: true
+  lambda_lag: 0.5
+  lag_scale_min: 360.0
+  use_softfix_bias: true
+  softfix_beta: 1.5
+
+fixing:
+  fix_slot_coef: 0.05
+  fix_mach_coef: 0.05
+  fix_topk_slots: 2
+  noop_penalty: -0.1
+  tail_margin_min: 20.0
+
+env:
+  
+  include_transport_times: true
+  include_time_windows: true
+  invalid_action_penalty: -1.0      # ό,τι έχεις
+  noop_penalty_base: 0.0
+  noop_penalty_per_min: 0.1
+
+features:
+  op_dim: 5
+  slot_dim: 4
+  machine_dim: 2
+  provider_dim: 1
+  part_dim: 3
+
+
+
 mode: "train"  # "prod"
 
 # Rolling horizon
@@ -57,3 +120,6 @@ reward:
 # Anticipatory scheduling (allow far-in-window placements)
 anticipation:
   allow_within_window: True      # keep as true; we already cap window via horizon
+
+data:
+  use_only_valid_cand_edges: true

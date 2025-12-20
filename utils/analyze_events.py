@@ -63,7 +63,7 @@ def parse_args():
     ap = argparse.ArgumentParser(description="Analyze FJSP JSONL event logs (extended).")
     ap.add_argument(
         "path", nargs="?",
-        default="/home/aktenidis/JSSPprojects/logs/events.jsonl",
+        default="/home/aktenidis/JSSPprojects/FJSP_Spanish_Pilot/logs/events.jsonl",
         help="Path to events.jsonl (default shown)"
     )
     ap.add_argument("--top", type=int, default=15, help="Show top-N rows in printed tables")

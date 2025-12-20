@@ -8,7 +8,7 @@ class HeteroGATv2FJSP(nn.Module):
     Hetero GAT for 5 type nodes: op, slot, machine, provider, part
     and edges : prec, cand, next, of, owned_by, has.
     """
-    def __init__(self, in_dims: dict, hidden_dim=128, out_dim=64, heads=4, dropout=0.1):
+    def __init__(self, in_dims: dict, hidden_dim=128, out_dim=64, heads=1, dropout=0.15):
         """
         in_dims: dict with in_dim per type,e.g.
           {"op": d_o, "slot": d_s, "machine": d_m, "provider": d_p, "part": d_pt}

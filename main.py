@@ -1,14 +1,18 @@
 # FJSP_Spanish_Pilot/scripts/main.py
-import os
-os.environ["PYTHONMALLOC"] = "debug"
-os.environ["CUDA_LAUNCH_BLOCKING"] = "1"   
-os.environ["TORCH_USE_CUDA_DSA"] = "1"  
+import os, faulthandler
+faulthandler.enable()
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+ 
 
 import faulthandler
 faulthandler.enable()
 
 import torch
 torch.set_num_threads(1)
+torch.set_num_interop_threads(1)
 
 if __name__ == "__main__" and __package__ is None:
     import sys
@@ -37,6 +41,7 @@ from training.orchestrator import PeriodOrchestrator, DEFAULT_OUT_ROOT
 from telemetry.periods import isoformat
 
 from utils.stress_test_builder import stress_test_builder
+from utils.config import load_config, cfg_get
 
 
 
@@ -115,14 +120,18 @@ def maybe_launch_gantt(args):
 def main(args):
     
     # 1) Factory + Transitions 
-    
-    factory_path = "/home/aktenidis/JSSPprojects/FJSP_Spanish_Pilot/synthetic_data/factory_transition.json"
+    path_root = Path(__file__).resolve().parent
+    factory_path = path_root / "synthetic_data/factory_transition.json"
     loader = FactoryLoader(factory_path, horizon_days=720, default_transition=0)
     g0, transition_matrix, t0 = loader.load()
 
     start_now = t0.hour*60 + t0.minute
     mask_builder = MaskBuilder()
     obs_builder  = ObservationBuilder(mask_builder)
+
+    cfg = load_config(path_root / "utils/config.yaml")
+
+    
 
     maybe_launch_gantt(args)
     
@@ -154,7 +163,7 @@ def main(args):
         obs_builder=obs_builder,
         request_gen=req_gen,
         transition_matrix=transition_matrix,
-        horizon_minutes=6*60,
+        horizon_minutes=4*60,
         start_now=start_now,
         advance_policy="event",
         fixed_dt=1.0,
@@ -186,11 +195,11 @@ def main(args):
     ppo_train(
         env, model, obs_builder,
         device=device,
-        updates=200,
-        target_steps_per_update=32768,
-        max_ep_len=2048,
+        horizon_days = 720,
+        target_steps_per_update=56, #4096
+        max_ep_len=256,#1024
         epochs=3,
-        minibatch_size=1024,
+        minibatch_size=32,
         gamma=0.99, gae_lambda=0.95,
         clip_eps=0.2, value_coef=0.5, entropy_coef=0.01,
         lr=3e-4,

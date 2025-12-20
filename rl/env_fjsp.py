@@ -862,7 +862,7 @@ class FJSPEnv:
 
         #  guard: if the system has been stuck (no valid actions) for 2+ cycles, drop all soft
         zero_streak = int(getattr(self, "zero_valid_streak", 0))
-        if zero_streak >= 2:
+        if zero_streak >= 10:
             soft_map.clear()
         else:
             for op_id in list(soft_map.keys()):
@@ -893,19 +893,7 @@ class FJSPEnv:
                     del soft_map[op_id]
                     continue
 
-                # Window rollover expiry:
-                # If this soft was recorded for a past window and we've rolled past its 'wu',
-                # we drop it. (We do not require exact equality with current window.)
-                if have_window and (wu is not None):
-                    try:
-                        wu_f = float(wu)
-                        if wu_f <= float(curr_wl):
-                            del soft_map[op_id]
-                            continue
-                    except Exception:
-                        
-                        pass
-
+                
                 # Also drop if the machine has zero available slots indexed 
                 try:
                     mslots = getattr(self.g, "machine_slots", {})
@@ -924,17 +912,44 @@ class FJSPEnv:
         except Exception:
             pass
 
-        #  logging 
+        
+
+    def _clear_soft_on_window_roll(self, prev_wl, prev_wu, new_wl, new_wu):
+        fc = getattr(self, "fixed_constraints", {}) or {}
+        soft_map = fc.get("op2mach_soft", {})
+        ops = getattr(self.g, "operations", {})
+        machines = getattr(self.g, "machines", {})
+
+        for op_id in list(soft_map.keys()):
+            rec = soft_map.get(op_id) or {}
+            mach_id = rec.get("mach_id", None)
+            wu = rec.get("wu", None)
+
+            
+            o = ops.get(op_id)
+            if (o is None) or (getattr(o, "status", None) != OpStatus.WAITING):
+                del soft_map[op_id]; continue
+            if (mach_id is None) or (mach_id not in machines):
+                del soft_map[op_id]; continue
+
+            
+            try:
+                if wu is not None and float(wu) <= float(new_wl):
+                    del soft_map[op_id]
+            except Exception:
+                pass
+
+        self.fixed_constraints = fc
         try:
             self._log_jsonl({
-                "type": "fix_housekeeping",
-                "now": float(now),
-                "hard_active": len(fc["op2slot"]),
-                "soft_active": len(fc["op2mach_soft"]),
+                "type": "soft_roll_cleanup",
+                "prev_window": [float(prev_wl), float(prev_wu)],
+                "new_window":  [float(new_wl),  float(new_wu)],
+                "soft_active": len(soft_map),
             })
         except Exception:
             pass
-    
+
     def _gc_pending_hard(self):
         if not hasattr(self, "_pending_hard") or not self._pending_hard:
             return
@@ -1013,18 +1028,6 @@ class FJSPEnv:
             age = float(self.now) - set_at
             if (ttl_min > 0.0) and (age > ttl_min + 1e-6):
                 to_delete.append(oid); continue
-
-            # Window rollover cleanup:
-            # If the record's [wl,wu) does not match the *current* window, drop it.
-            if (curr_wl is not None) and (curr_wu is not None):
-                # keep only if its target window equals the new current window
-                if not (isinstance(wl, (int, float)) and isinstance(wu, (int, float)) and
-                        abs(float(wl) - float(curr_wl)) < 1e-6 and
-                        abs(float(wu) - float(curr_wu)) < 1e-6):
-                    to_delete.append(oid); continue
-            else:
-                # if we cannot determine current window, be conservative and keep
-                pass
 
             # re-alignment: move the SOFT to a clearly better machine
             try:
@@ -1408,10 +1411,10 @@ class FJSPEnv:
     # -------------------------
     def reset(self) -> ObsPack:
         """
-        Episode reset με containers συμβατά με HARD/SOFT:
+        Episode reset with containers HARD/SOFT:
         - HARD: op2slot (active), op2slot_meta (metadata)
         - SOFT: op2mach_soft (bias-only), χωρίς op2mach_meta
-        Κάνει refresh/housekeeping πριν χτίσει το πρώτο observation.
+         Refresh/housekeeping befor building observation.
         """
         self._load_new_instance_if_needed()
 
@@ -1492,6 +1495,95 @@ class FJSPEnv:
             fixed_constraints=self.fixed_constraints,
             transition_matrix=self.transition_matrix
         )
+    def reset(
+        self,
+        *,
+        clear_hard: bool = True,      
+        preserve_soft: bool = False,  
+        keep_window: bool = False     
+    ) -> ObsPack:
+        self._load_new_instance_if_needed()
+
+        
+        if not getattr(self, "_first_reset_done", False):
+            self.now = self.now0
+            self._first_reset_done = True
+
+        self.episode_start_now = self.now
+        self._done = False
+
+        
+        if not keep_window:
+            self.horizon_T = float(self.now)
+
+        # episode id / counters
+        self.episode_id = getattr(self, "episode_id", 0) + 1
+        self.stats_epoch = {"arrivals": 0, "assignments": 0, "noops": 0}
+
+        # 2) fixed_constraints containers
+        fc = self.fixed_constraints if hasattr(self, "fixed_constraints") else {}
+        fc.setdefault("op2slot", set())
+        fc.setdefault("op2slot_meta", {})
+        fc.setdefault("op2mach_soft", {})
+        fc.pop("op2mach_meta", None)
+        fc.pop("op2mach", None)
+
+        if clear_hard:
+            fc["op2slot"].clear()
+            fc["op2slot_meta"].clear()
+
+        
+        self.fixed_constraints = fc
+
+        # 3) reset request generator @ current time
+        if self.request_gen is not None and hasattr(self.request_gen, "reset"):
+            self.request_gen.reset(self.now, self.g)
+
+        added = 0
+        if self.request_gen is not None and hasattr(self.request_gen, "maybe_inject"):
+            added = self.request_gen.maybe_inject(self.g, self.now, verbose=self.v.enabled) or 0
+            if added:
+                self.stats_epoch["arrivals"] += added
+
+        # 4) refresh & housekeeping
+        self.refresher.refresh_all(self.now)
+
+      
+        if not preserve_soft:
+            self._clear_obsolete_fixes()
+
+        wl, wu = self._current_window()
+
+         # nice logging (fixed f-string)
+        if added:
+            self.v.print(
+                f"[EP{self.episode_id:04d} | {fmt_ts(self.g.t0, self.now)}] RESET "
+                f"→ +{added} requests | now={self.now:.1f}m | window=[{wl:.1f},{wu:.1f})"
+            )
+        else:
+            self.v.print(
+                f"[EP{self.episode_id:04d} | {fmt_ts(self.g.t0, self.now)}] RESET "
+                f"| now={self.now:.1f}m | window=[{wl:.1f},{wu:.1f})"
+            )
+
+        self._log_jsonl({
+                    "type": "episode_start",
+                    "episode_id": int(self.episode_id),
+                    "now_min": float(self.now),
+                    "now_iso": fmt_ts(self.g.t0, self.now),
+                    "window": [float(wl), float(wu)],
+                    "counters": self.stats_epoch.copy()
+                })
+        self.zero_valid_streak = 0
+        
+
+        return self.obs_builder.build(
+            self.g, self.now,
+            window=(wl, wu),
+            fixed_constraints=self.fixed_constraints,
+            transition_matrix=self.transition_matrix
+        )
+
 
 
 
@@ -1598,6 +1690,9 @@ class FJSPEnv:
                 wl, wu = (self.now, self.now)
 
             try:
+                assert isinstance(self.g.slots, dict)
+                assert isinstance(self.g.operations, dict)
+                assert not (self.now != self.now)
                 next_obs = self.obs_builder.build(
                     self.g, self.now,
                     window=(wl, wu),
@@ -2117,7 +2212,7 @@ class FJSPEnv:
         """
         try:
             mid = self.g.slots[slot_id].machine_id
-            self.register_fix_op2mach(str(op_id), str(mid))
+            self.register_fix_op2mach(str(op_id), str(mid),for_next_window=False)
         except Exception:
             pass
         
@@ -2255,9 +2350,3 @@ class FJSPEnv:
             
             return (float(getattr(self, "near_fix_minutes", 45.0)),
                     max(5.0, min(30.0, 0.6 * float(getattr(self, "near_fix_minutes", 45.0)))))
-
-
-
-
-
-

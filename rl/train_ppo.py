@@ -12,13 +12,14 @@ from FJSP_Spanish_Pilot.rl.rollout_many import rollout_many
 from FJSP_Spanish_Pilot.utils.tensors import hetero_to_device , obs_to_device
 
 
+
 def ppo_train(
     env,                    # FJSPEnv
     model,                  # ActorCriticFJSP
     obs_builder,            # ObservationBuilder
     *,
     device="cpu",
-    updates=200,
+    horizon_days = 720,
     target_steps_per_update=32768,
     max_ep_len=2048,
     epochs=3,
@@ -43,13 +44,17 @@ def ppo_train(
       - HARD: only (op,slot) masks via env.register_fix_op2slot(..., for_next_window=True) from window tails (optional).
       - SOFT: bias-only; NEVER registered here. The bias is handled online in rollout_many via env.get_active_soft_fixes().
     """
+    use_amp = (device == "cuda")
+    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
     model.to(device)
     setattr(env, "fix_topk_slots", int(fix_topk_slots))
     optimizer = Adam(model.parameters(), lr=lr)
 
-    
+    update = 0
 
-    for upd in range(1, updates + 1):
+    while env.now < horizon_days * 24 * 60:
+
+        update += 1
         # 1) Rollout collection (+ window tails)
         transitions, steps, rstats, window_tails = rollout_many(
             env, model, obs_builder,
@@ -67,7 +72,8 @@ def ppo_train(
         # Global advantage normalization (only non-noop)
         with torch.no_grad():
             idx_all = list(range(len(buf)))
-            _, _, _, _, adv_all, _, is_noop_all = buf.tensors_for_indices(idx_all, device=device)
+            _, _, _, _, adv_all, _, _, _, _, is_noop_all = buf.tensors_for_indices(idx_all, device=device)
+
             mask = ~is_noop_all
             if mask.any():
                 adv_mean = adv_all[mask].mean().item()
@@ -92,95 +98,117 @@ def ppo_train(
 
         for _ in range(epochs):
             for idxs in buf.iter_minibatches(minibatch_size, shuffle=True):
-                actions, logp_old, values_old, returns, adv, obs_list, is_noop = buf.tensors_for_indices(idxs, device=device)
+                actions, logp_old, values_old, returns, adv, obs_list, data_list, slot2mach_list, slot_mids_list, is_noop = buf.tensors_for_indices(idxs, device=device)
                 adv = norm_adv(adv)
+
+                returns    = returns.view(-1)      
+                values_old = values_old.view(-1)
 
                 new_logp_list, entropy_list, vpred_list = [], [], []
                 slot_loss_terms, mach_loss_terms = [], []
-
                 for k, obs_cpu in enumerate(obs_list):
-                    obs_dev = obs_to_device(obs_cpu, device)
-                    data = obs_builder.build_heterodata(env.g, obs_dev)
-                    data = hetero_to_device(data, device)
-                    h, op_emb, slot_emb, mach_emb = model.encode(data)
-
-                    # critic on all samples (noop included)
-                    vpred_list.append(model.value(h).view(1))
-
-                    if not is_noop[k]:
-
-                        action_ids_t = obs_dev.action_ids.to(op_emb.device)
-                        valid_mask_t = obs_dev.valid_mask.to(op_emb.device)
-                        logits_t = model.pairwise_logits(op_emb, slot_emb, action_ids_t, valid_mask_t)
+                        obs_dev = obs_to_device(obs_cpu, device)
+                        data = data_list[k]
+                        data = hetero_to_device(data, device)
                         
-                        
-                        # lag-bias 
-                        if logits_t.numel() > 0 and torch.isfinite(logits_t).any().item():
-                            slot_dist = obs_dev.slot_feats[action_ids_t[:, 1], 3]  # dist=start-now
-                            slot_dist = slot_dist.to(logits_t.device)
-                            lag_scale  = float(getattr(env, "lag_scale_min", 360.0))
-                            lambda_lag = float(getattr(env, "lambda_lag", 0.5))
-                            logits_t = logits_t - lambda_lag * (slot_dist / max(1.0, lag_scale))
+                        h, op_emb, slot_emb, mach_emb = model.encode(data)
 
-                        if logits_t.numel() == 0 or (not torch.isfinite(logits_t).any().item()):
+                        # critic on all samples (noop included)
+                        vpred_list.append(model.value(h).view(1))
+
+                        if not is_noop[k]:
+
+                            action_ids_t = obs_dev.action_ids.to(op_emb.device)
+                            valid_mask_t = obs_dev.valid_mask.to(op_emb.device)
+                            # waiting-index -> global-index
+                            try:
+                                wait2glob = torch.tensor(
+                                    [obs_cpu.idx_maps["op"][oid] for oid in obs_cpu.op_ids],
+                                    dtype=torch.long, device=op_emb.device
+                                )
+                                action_ids_global = action_ids_t.clone()
+                                action_ids_global[:, 0] = wait2glob[action_ids_t[:, 0]]
+                            except Exception:
+                                action_ids_global = action_ids_t
+
+                            logits_t = model.pairwise_logits(op_emb, slot_emb, action_ids_global, valid_mask_t)
+                            
+                            
+                            # lag-bias 
+                            if logits_t.numel() > 0 and torch.isfinite(logits_t).any().item():
+                                slot_feats_t = obs_dev.slot_feats.to(action_ids_t.device)
+                                slot_dist = slot_feats_t[action_ids_t[:, 1], 3]  # dist=start-now
+                                slot_dist = slot_dist.to(logits_t.device)
+                                lag_scale  = float(getattr(env, "lag_scale_min", 360.0))
+                                lambda_lag = float(getattr(env, "lambda_lag", 0.5))
+                                logits_t = logits_t - lambda_lag * (slot_dist / max(1.0, lag_scale))
+
+                            if logits_t.numel() == 0 or (not torch.isfinite(logits_t).any().item()):
+                                new_logp_list.append(torch.tensor(0.0, device=device))
+                                entropy_list.append(torch.tensor(0.0, device=device))
+                            else:
+                                dist_t = Categorical(logits=logits_t)
+                                new_logp_list.append(dist_t.log_prob(actions[k]))
+                                entropy_list.append(dist_t.entropy().mean())
+
+                                # ===== Auxiliary heads =====
+                                a_idx = int(actions[k].item())
+                                        
+                                A_k = int(action_ids_t.size(0))
+
+                                if (fix_slot_coef > 0.0) and hasattr(model, "fixing_logits_masked") and A_k > 0:
+                                    try:
+                                        fix_logits, fix_mask = model.fixing_logits_masked(op_emb, slot_emb, action_ids_global, valid_mask_t)
+                                        if fix_logits.numel() > 0 and torch.isfinite(fix_logits).any().item():
+                                            y = torch.zeros_like(fix_logits)
+                                            if 0 <= a_idx < A_k:
+                                                y[a_idx] = 1.0
+                                            m = fix_mask & torch.isfinite(fix_logits)
+                                            if m.any():
+                                                loss_slot = bce(fix_logits[m], y[m]).mean()
+                                                slot_loss_terms.append(loss_slot)
+                                    except Exception:
+                                        pass
+
+                                # (op,machine) head
+                                if (fix_mach_coef > 0.0) and hasattr(model, "fixing_mach_logits_masked") and A_k > 0:
+                                    try:
+                                        # slot -> machine index 
+                                        slot2mach_idx = slot2mach_list[k]
+                                        slot_mids = slot_mids_list[k]
+
+                                        if slot2mach_idx is None or slot_mids is None:
+                                            raise RuntimeError("missing slot2mach snapshot")
+                                        
+                                        slot2mach_idx = slot2mach_idx.to(op_emb.device)
+                                        sel_wait_i, sel_j = action_ids_t[a_idx].tolist()
+                                        sel_opid = obs_cpu.op_ids[sel_wait_i]
+                                        sel_mid = slot_mids[sel_j]
+                                        
+                                        y_m = torch.zeros(A_k, dtype=torch.float32, device=op_emb.device)
+                                        for a_local in range(A_k):
+                                            oi, sj = action_ids_t[a_local].tolist()
+                                            if obs_cpu.op_ids[oi] == sel_opid and slot_mids[sj] == sel_mid:
+                                                y_m[a_local] = 1.0
+
+                                        fix_logits_mach, mask_mach = model.fixing_mach_logits_masked(
+                                            op_emb, mach_emb, action_ids_global, slot2mach_idx, valid_mask_t
+                                        )
+                                        if fix_logits_mach.numel() > 0 and torch.isfinite(fix_logits_mach).any().item():
+                                            m2 = mask_mach & torch.isfinite(fix_logits_mach)
+                                            if m2.any():
+                                                loss_mach = bce(fix_logits_mach[m2], y_m[m2]).mean()
+                                                mach_loss_terms.append(loss_mach)
+                                    except Exception:
+                                        pass
+                        else:
                             new_logp_list.append(torch.tensor(0.0, device=device))
                             entropy_list.append(torch.tensor(0.0, device=device))
-                        else:
-                            dist_t = Categorical(logits=logits_t)
-                            new_logp_list.append(dist_t.log_prob(actions[k]))
-                            entropy_list.append(dist_t.entropy().mean())
-
-                            # ===== Auxiliary heads =====
-                            a_idx = int(actions[k].item())
-                                       
-                            A_k = int(action_ids_t.size(0))
-
-                            if (fix_slot_coef > 0.0) and hasattr(model, "fixing_logits_masked") and A_k > 0:
-                                try:
-                                    fix_logits, fix_mask = model.fixing_logits_masked(op_emb, slot_emb, action_ids_t, valid_mask_t)
-                                    if fix_logits.numel() > 0 and torch.isfinite(fix_logits).any().item():
-                                        y = torch.zeros_like(fix_logits)
-                                        if 0 <= a_idx < A_k:
-                                            y[a_idx] = 1.0
-                                        m = fix_mask & torch.isfinite(fix_logits)
-                                        if m.any():
-                                            loss_slot = bce(fix_logits[m], y[m]).mean()
-                                            slot_loss_terms.append(loss_slot)
-                                except Exception:
-                                    pass
-
-                            # (op,machine) head
-                            if (fix_mach_coef > 0.0) and hasattr(model, "fixing_mach_logits_masked") and A_k > 0:
-                                try:
-                                    # slot -> machine index 
-                                    slot2mach_idx = torch.tensor(
-                                        [obs_cpu.idx_maps["machine"][env.g.slots[sid].machine_id] for sid in obs_cpu.slot_ids],
-                                        dtype=torch.long, device=op_emb.device
-                                    )
-                                    sel_i, sel_j = action_ids_t[a_idx].tolist()
-                                    sel_sid = obs_cpu.slot_ids[sel_j]
-                                    sel_mid = env.g.slots[sel_sid].machine_id
-
-                                    slot_mids = [env.g.slots[sid].machine_id for sid in obs_cpu.slot_ids]
-                                    y_m = torch.zeros(A_k, dtype=torch.float32, device=op_emb.device)
-                                    for a_local in range(A_k):
-                                        oi, sj = action_ids_t[a_local].tolist()
-                                        if oi == sel_i and slot_mids[sj] == sel_mid:
-                                            y_m[a_local] = 1.0
-
-                                    fix_logits_mach, mask_mach = model.fixing_mach_logits_masked(
-                                        op_emb, mach_emb, action_ids_t, slot2mach_idx, valid_mask_t
-                                    )
-                                    if fix_logits_mach.numel() > 0 and torch.isfinite(fix_logits_mach).any().item():
-                                        m2 = mask_mach & torch.isfinite(fix_logits_mach)
-                                        if m2.any():
-                                            loss_mach = bce(fix_logits_mach[m2], y_m[m2]).mean()
-                                            mach_loss_terms.append(loss_mach)
-                                except Exception:
-                                    pass
-                    else:
-                        new_logp_list.append(torch.tensor(0.0, device=device))
-                        entropy_list.append(torch.tensor(0.0, device=device))
+                
+                    
+                        
+                        del data, h, op_emb, slot_emb, mach_emb
+                        torch.cuda.empty_cache()
 
                 new_logp = torch.stack(new_logp_list, dim=0)
                 entropy  = torch.stack(entropy_list, dim=0)
@@ -224,8 +252,12 @@ def ppo_train(
 
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
+                
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
                 optimizer.step()
+                
+
+                
 
             # optional early stop on KL
             if kl_threshold is not None and last_kl > kl_threshold:
@@ -246,14 +278,14 @@ def ppo_train(
         aux_mach_mean = (aux_mach_accum / max(1, aux_cnt)) if fix_mach_coef > 0.0 else 0.0
 
         print(
-            f"[upd {upd:04d}] steps={steps} | episodes≈{rstats['episodes']} | "
+            f"[update={update} steps={steps} | episodes≈{rstats['episodes']} | "
             f"avg_ep_R={rstats['avg_ep_reward']:.2f} | arrivals={arr} | "
             f"assigned={asg} | noops={nps} | fix_slot={aux_slot_mean:.4f} | fix_mach={aux_mach_mean:.4f}"
         )
 
         if callable(on_update):
             try:
-                on_update(upd=upd, steps=steps, rstats=rstats, env=env, model=model, optimizer=optimizer)
+                on_update(upd=update, steps=steps, rstats=rstats, env=env, model=model, optimizer=optimizer)
             except Exception as e:
                 print(f"[on_update][WARN] {e}")
 
